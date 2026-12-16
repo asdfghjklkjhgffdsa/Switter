@@ -1,8 +1,9 @@
 // Switter — 캐릭터들이 쓰는 짧은 글 SNS (SillyTavern 확장)
-// - 서버 없이 실리 안에서만 돌아가요. 글 생성은 고른 연결 프로필로 (프리셋 프롬프트는 안 넣음).
+// - 실리 사용자별 파일에 저장해요. 글 생성은 고른 연결 프로필로 (프리셋 프롬프트는 안 넣음).
 // - 캐릭터는 실리 본편 최근 대화·카드에 연결된 로어북·연결된 페르소나를 참고해요 (읽기만).
 // - Switter에 올라온 글은 본편 프롬프트에 넣지 않아요.
 
+import { empty, copy, validate, merge, importLegacy, createStore } from './sync.js';
 import { world_info } from '../../../world-info.js';
 import { getCharaFilename } from '../../../utils.js';
 import { user_avatar } from '../../../personas.js';   // 지금 페르소나 (실시간 바인딩)
@@ -71,40 +72,205 @@ const DEFAULTS = {
     nLike: true,           // 내 글 좋아요
     profileAt: 0,          // 연결 프로필을 고른 시각 (다른 탭이 옛 값으로 덮었을 때 되살리기용)
 };
-const isOn = () => settings().enabled !== false;
+const isOn = () => ready && !db.offAt && settings().enabled !== false;
 const OFF_MSG = 'Switter가 꺼져 있어요 (설정 → Switter 활성화)';
 
 // ───────────────────────── 저장 ─────────────────────────
-let db = { accounts: {}, posts: [], rels: {}, me: { name: '', handle: '', bio: '' } };
-let saveTimer = null;
-let loadFailed = false;   // 불러오기 실패: 빈 데이터로 원래 것을 덮어쓰지 않음
-let gen = 0;              // 글 모두 지우기 등으로 올라감 → 그 전에 시작한 생성은 버림
-async function loadDb() {
-    for (let i = 0; i < 3; i++) {
-        try {
-            const v = await lf().getItem(STORE_KEY);
-            if (v && typeof v === 'object') db = { accounts: {}, posts: [], rels: {}, me: { name: '', handle: '', bio: '' }, ...v };
-            loadFailed = false;
-            return;
-        } catch (e) { console.warn('[Switter] 불러오기 실패', e); loadFailed = true; await new Promise((r) => setTimeout(r, 500)); }
+let db = empty(), base = empty(), ready = false, initializing, legacy, owner, generation = 0;
+let gen = 0, saveTimer, dirty = false, localQueue = Promise.resolve(), queueSync = Promise.resolve();
+let lastError = '', journalKey, lastSync = 0, skipped = false;
+const store = createStore(() => ctx().getRequestHeaders());
+const migrationKey = () => 'switter:v2:migrated:' + owner;
+const pendingPrefix = () => 'switter:v2:pending:' + encodeURIComponent(owner) + ':';
+// Lock user edits only during a server write. Reading, scrolling and closing stay available.
+let writing = false;
+function updateWriteState() {
+    if (!panel) return;
+    panel.setAttribute('aria-busy', String(writing));
+    const status = panel.querySelector('.sw-saving');
+    if (status) status.hidden = !writing;
+    const sync = panel.querySelector('[data-act="sync"] small');
+    if (sync) sync.textContent = owner + ' · ' + (writing ? '저장 중…' : lastError || (dirty ? '저장 대기 중' : '최근 확인 ' + new Date(lastSync).toLocaleTimeString()));
+    for (const el of panel.querySelectorAll('input:not(#sw-q),textarea,select')) {
+        if (writing && !el.dataset.swLock) {
+            const prop = el.matches('select,[type=range],[type=checkbox],[type=radio]') ? 'disabled' : 'readOnly';
+            if (el[prop]) continue;
+            el.dataset.swLock = prop;
+            el[prop] = true;
+        } else if (!writing && el.dataset.swLock) {
+            el[el.dataset.swLock] = false;
+            delete el.dataset.swLock;
+        }
     }
-    toast('Switter 데이터를 못 불러왔어요. 새로고침해 주세요. (원래 데이터는 그대로 둬요)');
 }
-let saving = Promise.resolve(), saveFails = 0;
-function writeDb() {
-    if (loadFailed) return Promise.resolve();
-    clearTimeout(saveTimer); saveTimer = null;
-    const snap = JSON.parse(JSON.stringify(db));   // 순서대로 하나씩 (늦게 끝난 옛 저장이 새 것을 덮지 않게)
-    saving = saving.then(() => lf().setItem(STORE_KEY, snap)).then(() => { saveFails = 0; }, (e) => {
-        console.warn('[Switter] 저장 실패', e);
-        if (++saveFails <= 3) saveTimer = setTimeout(writeDb, 1000 * saveFails);
-        else toast('Switter 저장에 실패했어요. 브라우저 저장 공간을 확인해 주세요.');
-    });
-    return saving;
+async function commitChange(change) {
+    writing = true;
+    try {
+        updateWriteState();
+        return await store.transaction(change);
+    } finally {
+        writing = false;
+        updateWriteState();
+    }
+}
+function blockedDuringSave(d) {
+    if (!writing) return false;
+    if (d.now && drafting.has(d.now)) return false;
+    if (d.act) return !['home', 'close', 'sheet-close', 'zoom-close', 'reply-open', 'me-av-view', 'cp-orig', 'cp-ko', 'cp-both', 'save-img'].includes(d.act);
+    return !(d.back || d.go || d.open || d.profile || d.tab || d.share || d.zoom);
+}
+function serial(fn) {
+    const next = queueSync.then(fn);
+    queueSync = next.catch(() => {});
+    return next;
+}
+function report(error) {
+    const msg = error?.message || '서버 연결 실패';
+    if (lastError !== msg) toast(msg + ' · 동기화를 다시 시도할게요.');
+    lastError = msg; updateWriteState();
+}
+function snapshot() {
+    const value = copy(db);
+    delete value.ntAt;
+    return value;
+}
+function applyServer(value, acknowledged = base) {
+    const current = snapshot();
+    const updated = merge(acknowledged, current, value);
+    base = copy(value);
+    lastSync = Date.now(); lastError = '';
+    if (JSON.stringify(updated) === JSON.stringify(current)) return;
+    // Preserve references held by pending character generation.
+    for (const [k, a] of Object.entries(updated.accounts)) {
+        const prev = db.accounts[k];
+        if (prev && prev.followedAt === a.followedAt) {
+            for (const field of Object.keys(prev)) if (!(field in a)) delete prev[field];
+            updated.accounts[k] = Object.assign(prev, a);
+        }
+    }
+    const old = new Map(db.posts.map(p => [p.id, p]));
+    updated.posts = updated.posts.map(p => old.has(p.id) ? Object.assign(old.get(p.id), p) : p);
+    if (updated.offAt && !db.offAt) { gen++; for (const job of drafting.values()) job.ctrl.abort(); }
+    db = { ...updated, ntAt: db.ntAt };
+    if (db.enabled != null) settings().enabled = db.enabled;
+    if (!view.sheet && !panel?.querySelector('textarea:focus,input:focus')) render();
+}
+function journal(value) {
+    localQueue = localQueue.then(() => value ? lf().setItem(journalKey, value) : lf().removeItem(journalKey))
+        .catch(() => toast('브라우저 임시 저장 실패 · 서버 저장이 끝날 때까지 창을 닫지 마세요.'));
 }
 function saveDb() {
+    if (!ready) return;
+    dirty = true;
+    generation++;
+    journal({ base, data: snapshot(), at: Date.now() });
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(writeDb, 300);
+    saveTimer = setTimeout(writeDb, 400);
+}
+function writeDb() {
+    clearTimeout(saveTimer); saveTimer = null;
+    return serial(async () => {
+        if (!ready || !dirty) return;
+        const version = generation, here = snapshot(), before = base;
+        const result = await commitChange(remote => merge(before, here, remote || empty()));
+        applyServer(result.db, here);
+        if (generation === version) { dirty = false; journal(null); }
+        else journal({ base, data: snapshot(), at: Date.now() });
+        updateWriteState();
+    }).catch(e => {
+        report(e);
+        if (dirty && !saveTimer) saveTimer = setTimeout(writeDb, 8000);
+    });
+}
+async function refresh() {
+    if (!ready) return;
+    if (dirty) { await writeDb(); if (dirty) return; }
+    return serial(async () => {
+        const next = await store.load(true);
+        if (next) applyServer(next);
+        lastSync = Date.now(); lastError = '';
+    }).catch(report);
+}
+async function boot(interactive) {
+    owner = await store.account();
+    let server = await store.load();
+    const local = lf();
+    const migrated = await local.getItem(migrationKey());
+    skipped = migrated === 'skipped';
+    legacy = null;
+    if (!migrated && !await local.getItem('switter:v2:claimed')) {
+        const old = await local.getItem(STORE_KEY);
+        if (old) {
+            const v = validate(old);
+            if (v.posts.length || Object.keys(v.accounts).length || Object.values(v.me).some(Boolean) || Object.keys(v.rels).length) legacy = v;
+        }
+    }
+    const pending = (await local.keys()).filter(k => k.startsWith(pendingPrefix()));
+    if ((legacy || pending.length) && !interactive) return false;
+    if (legacy) {
+        const prompt = '실리 계정 ' + owner + '에 이 브라우저의 기존 글·답글 ' + legacy.posts.length
+            + '건과 계정을 ' + (server ? '합칠까요? 같은 계정·관계는 서버 설정을 유지해요.' : '이전할까요?')
+            + '\n서버 운영자가 파일을 볼 수 있어요. 본인 자료만 이전하세요. 원본은 이 브라우저에 남아요.';
+        if (confirm(prompt)) {
+            await local.setItem('switter:v2:backup:' + owner, copy(legacy));
+            const result = await store.transaction(current => {
+                const next = importLegacy(current, legacy);
+                delete next.ntAt;
+                return next;
+            });
+            server = result.db;
+            await local.setItem(migrationKey(), 'imported');
+            await local.setItem('switter:v2:claimed', owner);
+        } else if (confirm('이전 없이 서버 데이터만 사용할까요? 브라우저 원본은 남겨요. 취소하면 열지 않아요.')) {
+            await local.setItem(migrationKey(), 'skipped');
+            skipped = true;
+        } else return false;
+        legacy = null;
+    }
+    for (const key of pending) {
+        const entry = await local.getItem(key);
+        if (!entry) continue;
+        if (!confirm('전송이 끝나지 않은 변경이 있어요. 다른 탭에서 저장 중이면 취소하세요. 지금 서버에 반영할까요?')) continue;
+        const result = await store.transaction(current => merge(validate(entry.base), validate(entry.data), current || empty()));
+        server = result.db;
+        if ((await local.getItem(key))?.at === entry.at) await local.removeItem(key);
+    }
+    journalKey = pendingPrefix() + uid();
+    base = copy(server || empty());
+    db = { ...copy(base), ntAt: Date.now() };
+    if (db.enabled != null || db.offAt) settings().enabled = !db.offAt && db.enabled !== false;
+    ready = true; lastSync = Date.now(); lastError = '';
+    restoreProfile();
+    return true;
+}
+async function loadDb(interactive = false) {
+    if (ready) return true;
+    if (initializing) {
+        await initializing;
+        if (ready || !interactive || initializing) return ready;
+    }
+    initializing = boot(interactive).catch(e => { if (interactive) toast('Switter를 열지 못했어요. ' + e.message); return false; })
+        .finally(() => { initializing = null; });
+    return initializing;
+}
+async function reserve(key, job) {
+    if (dirty) await writeDb();
+    if (dirty) throw Error('저장 완료 후 다시 시도해 주세요.');
+    return serial(async () => {
+        const result = await commitChange(current => {
+            const a = current?.accounts[key], now = Date.now();
+            if (!a || current.offAt || job.ctrl.signal.aborted || a.busyUntil > now
+                || (job.auto && (!a.auto || !a.perDay || a.nextAt > now))) return null;
+            a.busyUntil = now + 10 * 60_000; a.job = job.id;
+            return current;
+        });
+        if (result.db) applyServer(result.db);
+        return result.written && !job.ctrl.signal.aborted;
+    });
+}
+function release(key, job) {
+    const a = db.accounts[key];
+    if (a?.job === job.id) { delete a.busyUntil; delete a.job; saveDb(); }
 }
 function settings() {
     const all = ctx().extensionSettings;
@@ -662,7 +828,7 @@ async function draft(key, force = false, job = null) {
         answered && `[Replies to ${ch.name}'s replies on others' posts]\n${answered}`,
         tl.length && `[Timeline — recent posts by others]\n${tl.map((p, i) => `#${i + 1} @${handle(p.by)} (${who(p.by).name}, ${knows(key, p.by) ? relLine(key, p.by) : `stranger${p.by === 'me' ? '' : ''} — only their public profile${p.by === 'me' && db.me.bio ? ` (bio: "${db.me.bio}")` : p.by !== 'me' && db.accounts[p.by]?.bio ? ` (bio: "${db.accounts[p.by].bio}")` : ''}`})${canReply.has(p.id) ? '' : ' [no reply]'}: ${excerpt(p)}`).join('\n')}`,
     ].filter(Boolean).join('\n\n');
-    const alive = () => still(key, st) && isOn() && (!job || (drafting.get(key) === job && !job.ctrl.signal.aborted));
+    const alive = () => still(key, st) && isOn() && (!job || (drafting.get(key) === job && db.accounts[key]?.job === job.id && !job.ctrl.signal.aborted));
     const raw = await llm(sys, user, 900, 0.95, { signal: job?.ctrl.signal });
     if (!alive()) return null;   // 그 사이 취소했거나, 팔로우를 끊었거나, 글을 다 지웠거나, 껐음
     const items = parseActivity(raw).slice(0, 3);
@@ -922,7 +1088,6 @@ function checkNotes() {
         else if (p.text && me.test(p.text)) { if (s.nMention) notify(p.by, `${n}님이 나를 언급했어요`, p.text); }
         else if (!p.parentId) { if (s.nPost) notify(p.by, p.repostOf && !p.text ? `${n}님이 재게시했어요` : `${n}님이 새 글을 올렸어요`, p.text || excerpt(p)); }
     }
-    saveDb();
 }
 
 // ───────────────────────── 알아서 올리기 ─────────────────────────
@@ -933,24 +1098,26 @@ async function tick() {
     const h = new Date().getHours();
     const on = s.activeStart <= s.activeEnd ? h >= s.activeStart && h < s.activeEnd : h >= s.activeStart || h < s.activeEnd;
     if (!on) return;
-    const due = Object.entries(db.accounts).filter(([k, a]) => a.auto && a.perDay > 0 && charByKey(k) && !drafting.has(k) && (a.nextAt || 0) <= Date.now()).sort((x, y) => x[1].nextAt - y[1].nextAt)[0];
+    const due = Object.entries(db.accounts).filter(([k, a]) => a.auto && a.perDay > 0 && !(a.busyUntil > Date.now()) && charByKey(k) && !drafting.has(k) && (a.nextAt || 0) <= Date.now()).sort((x, y) => x[1].nextAt - y[1].nextAt)[0];
     if (!due) return;
-    const [key, a] = due;
+    const [key] = due;
     ticking = true;
-    a.nextAt = Date.now() + 15 * 60_000;   // 도는 동안 다시 안 잡히게
     const job = { id: uid(), ctrl: new AbortController(), auto: true };
     drafting.set(key, job); render();
     const next = () => Date.now() + (24 / Math.max(0.2, a.perDay || 2)) * 3600_000 * rand(0.5, 1.5);
     try {
+        if (!await reserve(key, job)) return;
         await draft(key, false, job);   // 글 대신 좋아요·재게시만 해도 성공
+        if (db.accounts[key]?.job !== job.id) return;
         if (db.accounts[key]) { db.accounts[key].fails = 0; db.accounts[key].nextAt = next(); }
     } catch (e) {
+        if (db.accounts[key]?.job !== job.id) { report(e); return; }
         if (job.ctrl.signal.aborted || !isOn()) { if (db.accounts[key]) db.accounts[key].nextAt = next(); }   // 내가 취소·끈 건 실패가 아님: 다음 차례로
         else {
             console.warn('[Switter] 글 실패', e);
             if (db.accounts[key]) { const f = (db.accounts[key].fails || 0) + 1; db.accounts[key].fails = f; db.accounts[key].nextAt = Date.now() + Math.min(120, 15 * 2 ** (f - 1)) * 60_000; }
         }
-    } finally { ticking = false; if (drafting.get(key) === job) drafting.delete(key); saveDb(); render(); }
+    } finally { ticking = false; if (drafting.get(key) === job) drafting.delete(key); release(key, job); render(); }
 }
 
 // ── 지금 글 받기 / 받기 취소 (캐릭터마다 따로, 자동 올리기와 같은 상태) ──
@@ -962,7 +1129,10 @@ function toggleDraft(key) {
     if (!db.accounts[key] || !charByKey(key)) return;
     const job = { id: uid(), ctrl: new AbortController() };
     drafting.set(key, job); render();
-    draft(key, true, job).then((p) => {
+    reserve(key, job).then(ok => {
+        if (!ok) throw Error('다른 기기에서 생성 중이거나 계정 상태가 바뀌었어요.');
+        return draft(key, true, job);
+    }).then((p) => {
         if (drafting.get(key) !== job) return;
         if (!p) return toast('지금은 올릴 게 없대요');
         toast(`${who(key).name}님이 글을 올렸어요`);
@@ -970,7 +1140,7 @@ function toggleDraft(key) {
         if (a) { const gap = (24 / Math.max(0.2, a.perDay || 2)) * 3600_000; a.nextAt = Math.max(a.nextAt || 0, Date.now() + gap * rand(0.5, 1)); saveDb(); }
     }).catch((err) => {
         if (drafting.get(key) === job && !job.ctrl.signal.aborted && err?.name !== 'AbortError') toast(`못 올렸어요: ${err.message}`);
-    }).finally(() => { if (drafting.get(key) === job) drafting.delete(key); render(); });
+    }).finally(() => { release(key, job); if (drafting.get(key) === job) drafting.delete(key); render(); });
 }
 // 켜기·끄기: 끄면 하던 생성은 모두 버리고, 예약된 글·답글은 멈춤. 다시 켜면 멈춘 만큼 미뤄서 한꺼번에 안 터지게
 function setEnabled(v) {
@@ -987,8 +1157,9 @@ function setEnabled(v) {
         for (const a of Object.values(db.accounts)) if ((a.nextAt || 0) < now + 20 * 60_000) a.nextAt = now + rand(20, 120) * 60_000;
         delete db.offAt; db.ntAt = now;
     }
+    db.enabled = v;
     setSetting('enabled', v);
-    writeDb();
+    saveDb(); writeDb();
 }
 
 // ───────────────────────── 화면 ─────────────────────────
@@ -1093,7 +1264,9 @@ const visible = (p) => p.at <= Date.now() && !(db.offAt && p.by !== 'me' && p.at
 const repliesUnder = (id) => db.posts.filter((p) => p.rootId === id && visible(p));
 const av = (key, size, link = true) => `<img class="sw-av" style="width:${size}px;height:${size}px" src="${esc(avatarUrl(key))}" ${link ? `data-profile="${esc(key)}"` : ''} onerror="this.classList.add('none')">`;
 
-function openPanel() {
+async function openPanel() {
+    if (!ready && !await loadDb(true)) return;
+    if (Date.now() - lastSync > 1000) refresh();
     if (!panel) {
         panel = document.createElement('div');
         panel.id = 'switter-panel';
@@ -1108,7 +1281,7 @@ function openPanel() {
         avFile.addEventListener('change', () => {
             const f = avFile.files?.[0];
             avFile.value = '';
-            if (!f) return;   // 고르다 취소: 원래 사진 그대로
+            if (!f || writing) return;   // 고르다 취소: 원래 사진 그대로
             shrinkImage(f).then((url) => {
                 if (view.avMode === 'draft' && view.meDraft) view.meDraft.avatar = url;   // 프로필 수정 중: 저장 눌러야 반영
                 else { db.me.avatar = url; saveDb(); }
@@ -1393,6 +1566,8 @@ function settingsPage() {
     const tog = (k) => `<input type="checkbox" class="sw-switch" data-set="${k}" ${s[k] ? 'checked' : ''}>`;
     return `${navbar('설정')}
         <div class="sw-scroll sw-grouped">
+            ${group('동기화', `<div class="sw-cell link" data-act="sync">${sq('globe', '#30b0c7')}<span class="sw-cl"><span class="sw-lt">지금 동기화</span><small>${esc(owner)} · ${lastError ? esc(lastError) : dirty ? '저장 대기 중' : '최근 확인 ' + new Date(lastSync).toLocaleTimeString()}</small></span></div>`
+                + (skipped ? '<div class="sw-cell link" data-act="restore-legacy">기존 브라우저 자료 가져오기</div>' : ''), '같은 실리 계정으로 접속한 기기끼리 글과 계정을 공유해요.')}
             ${group('', cell('power', s.enabled !== false ? '#34c759' : '#8e8e93', 'Switter 활성화', `<input type="checkbox" class="sw-switch" data-set="enabled" ${s.enabled !== false ? 'checked' : ''}>`), '끄면 자동 글·답글·좋아요·재게시·예약 답글 공개·알림·AI 요청이 모두 멈춰요. 글과 설정은 그대로 남고, 다시 켜면 멈춘 동안 밀린 일이 한꺼번에 오지 않아요. 창 닫기(X)와는 따로예요.')}
             ${group('연결', cell('plug', '#5856d6', '연결 프로필', `<select data-set="profile">${opt('', '지금 연결 그대로', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`)
                 + `<div class="sw-cell link" data-go="inject">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">시스템 프롬프트 추가</span><small>${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length ? `${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length}개 켜짐` : '없음'}</small></span>${ic('chev', 'chev')}</div>`, '프로필의 API·모델만 쓰고, 프로필의 프리셋 프롬프트는 넣지 않아요. 넣고 싶은 지시는 시스템 프롬프트 추가에 적어 주세요.')}
@@ -1582,7 +1757,8 @@ function render(resetScroll = false, toY = null) {
     const pg = top_();
     const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : pg.t === 'inject' ? injectPage() : homePage();
     const zoom = view.zoom ? `<div class="sw-zoom" data-act="zoom-close"><img src="${esc(view.zoom[0])}" ${view.zoom[1] ? `onerror="this.onerror=null;this.src='${esc(view.zoom[1])}'"` : ''}><span class="sw-btn" data-act="zoom-close">${ic('x')}</span></div>` : '';
-    panel.innerHTML = `<div class="sw-page">${body}</div>${bottomBar()}${sheetHtml()}${zoom}`;
+    panel.innerHTML = `<div class="sw-page">${body}</div>${bottomBar()}${sheetHtml()}${zoom}<div class="sw-saving" role="status" hidden>저장 중…</div>`;
+    updateWriteState();
     for (const [id, [v, f]] of Object.entries(keep)) { const el = panel.querySelector('#' + id); if (el) { el.value = v; if (f) { el.focus(); el.setSelectionRange(v.length, v.length); } } }
     const ta = panel.querySelector('#sw-reply');
     if (ta && ta.value) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 160) + 'px'; }
@@ -1606,6 +1782,7 @@ async function onClick(e) {
     const t = e.target.closest('[data-act],[data-go],[data-open],[data-profile],[data-like],[data-rt],[data-reply],[data-del],[data-follow],[data-now],[data-redo],[data-handles],[data-handle],[data-step],[data-back],[data-replyto],[data-edit],[data-save],[data-share],[data-zoom],[data-tab]');
     if (!t || t.disabled) return;
     const d = t.dataset;
+    if (blockedDuringSave(d)) { e.preventDefault(); return; }
     if (d.back) return back();
     if (d.go) { if (top_().t !== d.go) go({ t: d.go, key: d.key }); return; }
     if (d.replyto !== undefined) { view.replyTo = d.replyto || null; render(); panel.querySelector('#sw-reply')?.focus(); return; }
@@ -1664,6 +1841,15 @@ async function onClick(e) {
         return go({ t: 'profile', key: d.profile });
     }
     switch (d.act) {
+        case 'restore-legacy':
+            if (!skipped || !confirm('기존 브라우저 자료를 다시 선택하려면 새로고침이 필요해요. 계속할까요?')) return;
+            if (dirty) await writeDb();
+            if (dirty || drafting.size || planning.size) return toast('진행 중인 저장과 생성이 끝난 뒤 다시 시도해 주세요.');
+            await lf().removeItem(migrationKey());
+            return location.reload();
+        case 'sync':
+            await refresh(); render();
+            return toast(lastError || (dirty ? '저장 대기 중이에요.' : '동기화했어요.'));
         case 'close': return closePanel();
         case 'home': return home();
         case 'pick': view.sheet = { t: 'pick' }; return render();
@@ -1761,6 +1947,7 @@ async function onClick(e) {
 function onChange(e) {
     const el = e.target;
     if (!panel || !panel.contains(el)) return;
+    if (writing) return;
     if (el.dataset.inj !== undefined) {
         const list = [...(settings().inject || [])], i = Number(el.dataset.inj), f = el.dataset.f;
         if (!list[i]) return;
@@ -1795,6 +1982,7 @@ function onChange(e) {
 }
 function onInput(e) {
     if (!panel || !panel.contains(e.target)) return;
+    if (writing && e.target.id !== 'sw-q') return;
     if (e.target.id === 'sw-q') { view.q = e.target.value; render(); }
     if (e.target.type === 'range') { const b = e.target.previousElementSibling?.querySelector('b'); if (b) b.textContent = `${e.target.value}%`; }
     if (e.target.id === 'sw-reply' || e.target.id === 'sw-new') { e.target.style.height = 'auto'; e.target.style.height = Math.min(e.target.scrollHeight, 160) + 'px'; }
@@ -1887,9 +2075,8 @@ function restoreProfile() {
 }
 
 (async function init() {
-    await loadDb();
     settings();
-    restoreProfile();
+    loadDb();
     addMenu();
     document.addEventListener('change', onChange);
     document.addEventListener('input', onInput);
@@ -1904,10 +2091,11 @@ function restoreProfile() {
     eventSource.on(eventTypes.CHARACTER_EDITED, () => storyCache.clear());
     const flush = () => { if (saveTimer) writeDb(); };
     window.addEventListener('pagehide', flush);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); else refresh(); });
     setInterval(() => { tick(); if (panel && !panel.hidden && !view.sheet && !view.zoom && !panel.querySelector('textarea:focus,input:focus')) render(); }, 60_000);
     setTimeout(tick, 15_000);
-    if (!db.ntAt) { db.ntAt = Date.now(); saveDb(); }
+    window.addEventListener('online', refresh);
+    setInterval(() => { if (!document.hidden && ready && (isOn() || (panel && !panel.hidden))) refresh(); }, 30000);
     setInterval(checkNotes, 20_000);
     try {
         ctx().registerSlashCommand?.('switter', () => { openPanel(); return ''; }, [], '– Switter 열기', true, true);
