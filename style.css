@@ -126,6 +126,11 @@
 .sw-text { white-space: pre-wrap; word-break: break-word; font-size: calc(15px * var(--fs, 1)); margin-top: 1px; }
 .sw-text.small { font-size: calc(14.5px * var(--fs, 1)); }
 .sw-ko { white-space: pre-wrap; color: var(--sub); opacity: .85; font-size: calc(13px * var(--fs, 1)); margin-top: 4px; }
+#switter-panel .sw-tr-retry {
+    display: block; padding: 6px 0; margin: 0; color: var(--accent); border: none;
+    background: transparent; font: inherit; font-size: calc(13px * var(--fs, 1)); cursor: pointer;
+}
+#switter-panel .sw-tr-retry:disabled { color: var(--sub); cursor: wait; }
 .sw-ko.small { font-size: calc(12.5px * var(--fs, 1)); }
 .sw-meta { display: flex; align-items: center; gap: 4px; color: var(--sub); font-size: 14px; margin-top: 6px; }
 .sw-meta .sw-ic { width: 15px; height: 15px; }

@@ -64,7 +64,7 @@ function client(data = new Map(), accept = true, backend = transport()) {
         },
     };
     return Function(...Object.keys(stubs), code + `
-        return { loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
+        return { api: ctx(), settings, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
             close: () => clearTimeout(saveTimer) };
     `)(...Object.values(stubs));
 }
@@ -75,12 +75,27 @@ try {
     const legacy = new Map([['switter:v1', copy(original)]]);
     assert.equal(await client(legacy, false).loadDb(true), false);
     assert.equal(await a.load(), null);
+    assert.deepEqual(legacy.get('switter:v1'), original);
+    const interrupted = client(legacy, true, (path, opts) => path.endsWith('/upload') ? Promise.reject(Error('offline')) : transport()(path, opts));
+    assert.equal(await interrupted.loadDb(true), false);
+    assert.deepEqual(legacy.get('switter:v1'), original);
+    assert.deepEqual(legacy.get('switter:v2:backup:test'), original);
     const pc = client(legacy);
     assert.equal(await pc.loadDb(false), false);
     assert(await pc.loadDb(true));
-    assert.match(pc.settingsPage(), /지금 동기화/);
-    assert.deepEqual(legacy.get('switter:v1'), original);
-    assert.deepEqual(legacy.get('switter:v2:backup:test'), original);
+    assert.doesNotMatch(pc.settingsPage(), /지금 동기화|data-act="sync"/);
+    assert.match(pc.settingsPage(), /글 생성 모델과 동일/);
+    assert(!source.includes('}, 30000)'));
+    assert(!legacy.has('switter:v1') && !legacy.has('switter:v2:backup:test'));
+    const previous = new Map([...legacy, ['switter:v1',copy(original)], ['switter:v2:backup:test',copy(original)], ['unrelated', 42]]);
+    const changed = new Map(previous);
+    changed.set('switter:v1', mobile);
+    assert(await client(changed).loadDb(false));
+    assert.deepEqual(changed.get('switter:v1'), mobile);
+    assert(await client(previous).loadDb(false));
+    assert(!previous.has('switter:v1') && !previous.has('switter:v2:backup:test'));
+    assert.equal(previous.get('unrelated'), 42);
+    console.log('PASS: verified cleanup, prior migration, cancel, failed import and changed source');
     const phone = client(new Map([['switter:v1', mobile]]));
     assert(await phone.loadDb(true));
     await pc.refresh();
@@ -146,6 +161,47 @@ try {
     assert.equal(editing.dirty(), false);
     assert(!field.readOnly && !select.disabled && !editing.blockedDuringSave({ act: 'post' }));
     console.log('PASS: UI lock, navigation, success/error unlock and asynchronous changes');
+    const model = client(new Map(), true, transport('other'));
+    assert(await model.loadDb(true));
+    const calls = [];
+    model.api.ConnectionManagerRequestService = {
+        getSupportedProfiles: () => [{ id: 'author', name: 'Author' }, { id: 'translator', name: 'Translator' }],
+        sendRequest: async (id, messages) => {
+            calls.push({ id, messages });
+            return { content: '1. 안녕' };
+        },
+    };
+    model.api.generateRaw = async () => { throw Error('Unexpected fallback'); };
+    Object.assign(model.settings(), { profile: 'author', inject: [{ text: 'WRITING_ONLY', on: true }] });
+    const example = { ...post('foreign'), by: 'A', text: 'Hi', ko: '' };
+    await model.translate([{ ...example }]);
+    assert.equal(calls[0].id, 'author');
+    model.settings().translationProfile = 'translator';
+    await model.llm('WRITE','test');
+    assert.equal(calls[1].id, 'author');
+    assert(calls[1].messages[0].content.includes('WRITING_ONLY'));
+    const reply = { ...example, id: 'reply', parentId: example.id, rootId: example.id };
+    model.get().posts.push(example, reply);
+    assert.match(model.translationRow(reply,model.settings()), /번역 다시 시도/);
+    await Promise.all([model.retryTranslation(reply.id), model.retryTranslation(reply.id)]);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].id, 'translator');
+    assert(!JSON.stringify(calls[2].messages).includes('WRITING_ONLY'));
+    assert.equal(calls[2].messages[1].content, '1. Hi');
+    assert.equal(reply.ko, '안녕');
+    assert.equal(example.ko, '');
+    assert.doesNotMatch(model.translationRow(reply,model.settings()), /다시 시도/);
+    await model.writeDb();
+    model.settings().translationProfile = 'missing';
+    await model.translate([example]);
+    assert.equal(calls.length, 3);
+    assert.equal(example.text, 'Hi');
+    assert.match(model.settingsPage(), /프로필 다시 선택/);
+    const reopened = client(new Map(), true, transport('other'));
+    assert(await reopened.loadDb(true));
+    assert.equal(reopened.get().posts.length, 2);
+    assert.equal(reopened.get().posts[1].ko, '안녕');
+    console.log('PASS: generation vs translation routing, no fallback, retry once, persistence');
 } finally {
     http.close();
     rmSync(root, { recursive: true, force: true });

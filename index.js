@@ -51,6 +51,7 @@ const DEFAULTS = {
     auto: true,            // 알아서 올리기
     profile: '',           // 연결 프로필 id ('' = 지금 연결)
     lang: 'English',       // 기본 글 언어
+    translationProfile: '', // 비어 있으면 글 생성 모델 사용
     translate: true,       // 한국어 번역 같이 받기 (글 언어가 한국어가 아닐 때)
     showKo: true,          // 번역 보이기
     textSize: 15,          // 글씨 크기 (본문 기준 px, 나머지 글씨도 같은 비율)
@@ -89,8 +90,6 @@ function updateWriteState() {
     panel.setAttribute('aria-busy', String(writing));
     const status = panel.querySelector('.sw-saving');
     if (status) status.hidden = !writing;
-    const sync = panel.querySelector('[data-act="sync"] small');
-    if (sync) sync.textContent = owner + ' · ' + (writing ? '저장 중…' : lastError || (dirty ? '저장 대기 중' : '최근 확인 ' + new Date(lastSync).toLocaleTimeString()));
     for (const el of panel.querySelectorAll('input:not(#sw-q),textarea,select')) {
         if (writing && !el.dataset.swLock) {
             const prop = el.matches('select,[type=range],[type=checkbox],[type=radio]') ? 'disabled' : 'readOnly';
@@ -191,6 +190,24 @@ async function refresh() {
         lastSync = Date.now(); lastError = '';
     }).catch(report);
 }
+async function clearImportedCopies(local, server) {
+    if (!server || await local.getItem('switter:v2:claimed') !== owner) return;
+    const key = 'switter:v2:backup:' + owner;
+    const backup = await local.getItem(key);
+    if (!backup) return;
+    const source = validate(backup);
+    const ids = new Set(server.posts.map(p => p.id));
+    const original = await local.getItem(STORE_KEY);
+    if (source.posts.some(p => !ids.has(p.id))
+        || Object.keys(source.accounts).some(k => !Object.hasOwn(server.accounts, k))
+        || Object.keys(source.rels).some(k => !Object.hasOwn(server.rels, k))
+        || (original && JSON.stringify(validate(original)) !== JSON.stringify(source))) {
+        toast('이전 자료와 다른 내용이 있어 브라우저 사본을 보관했어요.');
+        return;
+    }
+    if (original) await local.removeItem(STORE_KEY);
+    await local.removeItem(key);
+}
 async function boot(interactive) {
     owner = await store.account();
     let server = await store.load();
@@ -209,15 +226,18 @@ async function boot(interactive) {
     if ((legacy || pending.length) && !interactive) return false;
     if (legacy) {
         const prompt = '실리 계정 ' + owner + '에 이 브라우저의 기존 글·답글 ' + legacy.posts.length
-            + '건과 계정을 ' + (server ? '합칠까요? 같은 계정·관계는 서버 설정을 유지해요.' : '이전할까요?')
-            + '\n서버 운영자가 파일을 볼 수 있어요. 본인 자료만 이전하세요. 원본은 이 브라우저에 남아요.';
+            + '건과 계정을 ' + (server ? '합칠까요?' : '이전할까요?')
+            + '\n서버 운영자가 파일을 볼 수 있어요. 겹치는 설정은 서버 값을 유지해요. 이전 확인 후 이 브라우저의 스위터 원본과 임시 백업을 삭제해요.';
         if (confirm(prompt)) {
             await local.setItem('switter:v2:backup:' + owner, copy(legacy));
+            let expected;
             const result = await store.transaction(current => {
                 const next = importLegacy(current, legacy);
                 delete next.ntAt;
+                expected = JSON.stringify(next);
                 return next;
             });
+            if (!result.written || JSON.stringify(result.db) !== expected) throw Error('서버 이전 결과가 달라 브라우저 원본을 유지했어요.');
             server = result.db;
             await local.setItem(migrationKey(), 'imported');
             await local.setItem('switter:v2:claimed', owner);
@@ -226,6 +246,10 @@ async function boot(interactive) {
             skipped = true;
         } else return false;
         legacy = null;
+    }
+    if (await local.getItem(migrationKey()) === 'imported') {
+        try { await clearImportedCopies(local, server); }
+        catch { toast('브라우저 사본 정리를 완료하지 못했어요. 다음 접속 때 다시 확인해요.'); }
     }
     for (const key of pending) {
         const entry = await local.getItem(key);
@@ -412,9 +436,9 @@ function withInject(system, user) {
     }
     return [sys, usr];
 }
-function llm(system, user, len = 700, temp, { raw = false, signal = null } = {}) {
+function llm(system, user, len = 700, temp, { translation = false, signal = null } = {}) {
     if (!isOn()) return Promise.reject(new Error(OFF_MSG));
-    if (!raw) [system, user] = withInject(system, user);
+    if (!translation) [system, user] = withInject(system, user);
     const stop = () => { if (signal?.aborted) throw new DOMException('취소했어요', 'AbortError'); if (!isOn()) throw new Error(OFF_MSG); };
     // 한 번에 하나씩 (본편 연결을 같이 쓰니까)
     // 생각하는 모델은 생각에 토큰을 먼저 써서 짧게 주면 빈 답이 옴 → 넉넉히, 비면 한 번 더 길게
@@ -431,7 +455,11 @@ function llm(system, user, len = 700, temp, { raw = false, signal = null } = {})
     };
     const once = async (len) => {
         const c = ctx();
-        const id = settings().profile;
+        const s = settings();
+        const id = (translation && s.translationProfile) || s.profile;
+        if (translation && s.translationProfile && !c.ConnectionManagerRequestService?.getSupportedProfiles()?.some(p => p.id === id)) {
+            throw Error('번역 모델의 연결 프로필을 확인해 주세요.');
+        }
         let r;
         if (id && c.ConnectionManagerRequestService) {
             // 연결 프로필의 API·모델만 쓰고, 프로필에 묶인 프리셋 프롬프트는 넣지 않음
@@ -477,15 +505,44 @@ function readTr(raw, todo) {
     if (!got.size && todo.length === 1 && /[가-힣]/.test(t)) got.set(1, t.trim());   // 번호 없이 한 줄만
     for (const [n, v] of got) { const x = todo[n - 1]; if (x && v && /[가-힣]/.test(v)) x.ko = v.replace(/^["“]|["”]$/g, '').replace(/ \/ /g, '\n').trim(); }
 }
+const translating = new Set();
+const untranslated = x => x.text && !x.ko && x.by !== 'me' && needKo(x.by) && !koOnly(x.text);
 async function translate(items, signal = null) {
-    let todo = items.filter((x) => x.text && !x.ko && needKo(x.by) && !koOnly(x.text));
+    let todo = items.filter(untranslated);
     for (let i = 0; i < 2 && todo.length; i++) {
         if (signal?.aborted || !isOn()) return;
         try {
-            const raw = await llm((settings().trPrompt || DEFAULT_TR_PROMPT) + '\n\n' + TR_FORMAT, todo.map((x, j) => `${j + 1}. ${x.text.replace(/\n/g, ' / ')}`).join('\n'), Math.max(600, 300 + todo.reduce((n, x) => n + x.text.length, 0) * 3), 0.3, { raw: true, signal });
+            const raw = await llm((settings().trPrompt || DEFAULT_TR_PROMPT) + '\n\n' + TR_FORMAT, todo.map((x, j) => `${j + 1}. ${x.text.replace(/\n/g, ' / ')}`).join('\n'), Math.max(600, 300 + todo.reduce((n, x) => n + x.text.length, 0) * 3), 0.3, { translation: true, signal });
             readTr(raw, todo);
-        } catch (e) { if (e?.name === 'AbortError') return; console.warn('[Switter] 번역 실패', e); }
+        } catch (e) { if (e?.name === 'AbortError') return; console.warn('[Switter] 번역 실패', e); return; }
         todo = todo.filter((x) => !x.ko);   // 빠진 것만 한 번 더
+    }
+}
+
+// 원문과 연결된 글은 그대로 두고, 선택한 항목의 번역만 다시 요청한다.
+function translationRow(p, s) {
+    if (!s.showKo) return '';
+    if (p.ko) return `<div class="sw-ko">${esc(p.ko)}</div>`;
+    if (!isOn() || !untranslated(p)) return '';
+    const busy = translating.has(p.id);
+    return `<button type="button" class="sw-tr-retry" data-act="translate-again" data-id="${esc(p.id)}" ${busy ? 'disabled' : ''}>${busy ? '번역 중…' : '번역 다시 시도'}</button>`;
+}
+async function retryTranslation(id) {
+    const p = db.posts.find(x => x.id === id);
+    if (writing || !p || !untranslated(p) || !isOn() || translating.has(id)) return;
+    const item = { by: p.by, text: p.text };
+    translating.add(id);
+    try {
+        render();
+        await translate([item]);
+        const current = db.posts.find(x => x.id === id);
+        if (!isOn() || !current || current.ko || current.text !== item.text) return;
+        if (!item.ko) return toast('번역하지 못했어요. 번역 모델과 연결 상태를 확인해 주세요.');
+        current.ko = item.ko;
+        saveDb();
+    } finally {
+        translating.delete(id);
+        render();
     }
 }
 
@@ -1266,7 +1323,7 @@ const av = (key, size, link = true) => `<img class="sw-av" style="width:${size}p
 
 async function openPanel() {
     if (!ready && !await loadDb(true)) return;
-    if (Date.now() - lastSync > 1000) refresh();
+    if (Date.now() - lastSync > 1000 || dirty) refresh();
     if (!panel) {
         panel = document.createElement('div');
         panel.id = 'switter-panel';
@@ -1355,7 +1412,7 @@ function postRow(p0, { inThread = false, lineBelow = false, detail = false } = {
         ${top}
         <div class="sw-dhead">${av(p.by, 40)}<div class="sw-dwho"><b data-profile="${esc(p.by)}">${esc(w.name)}</b><span class="sw-h">@${esc(w.handle)}</span></div><span class="sw-more" data-del="${esc(plainRt ? p0.id : p.id)}">${ic('more')}</span></div>
         ${p.text ? `<div class="sw-text">${glueEnd(p.text)}</div>` : ''}
-        ${p.ko && s.showKo ? `<div class="sw-ko">${esc(p.ko)}</div>` : ''}
+        ${translationRow(p, s)}
         ${p.link ? `<div class="sw-link">${ic('link')}<span>${esc(p.link)}</span></div>` : ''}
         ${p.repostOf ? quoteCard(db.posts.find((x) => x.id === p.repostOf)) : ''}
         <div class="sw-full">${fullTime(p.at)}</div>
@@ -1369,7 +1426,7 @@ function postRow(p0, { inThread = false, lineBelow = false, detail = false } = {
         <div class="sw-main${lineBelow ? ' gap' : ''}">
             <div class="sw-name"><b data-profile="${esc(p.by)}">${esc(w.name)}</b><span class="sw-h">@${esc(w.handle)}</span><span class="sw-t">· ${agoKo(p.at)}</span><span class="sw-more" data-del="${esc(plainRt ? p0.id : p.id)}">${ic('more')}</span></div>
             ${p.text ? `<div class="sw-text">${inThread ? glueEnd(p.text) : esc(p.text)}</div>` : ''}
-            ${p.ko && s.showKo ? `<div class="sw-ko">${esc(p.ko)}</div>` : ''}
+            ${translationRow(p, s)}
             ${p.link ? `<div class="sw-link">${ic('link')}<span>${esc(p.link)}</span></div>` : ''}
             ${p.repostOf ? quoteCard(db.posts.find((x) => x.id === p.repostOf)) : ''}
             <div class="sw-acts">
@@ -1413,7 +1470,7 @@ function replyItem(r) {
             <div class="sw-name"><b data-profile="${esc(r.by)}">${esc(w.name)}</b><span class="sw-h">@${esc(w.handle)}</span><span class="sw-t">· ${agoKo(r.at)}</span><span class="sw-more" data-del="${esc(r.id)}">${ic('more')}</span></div>
             <div class="sw-to">${parent ? `@${esc(who(parent.by).handle)}에게 답글` : '지워진 글에 단 답글'}</div>
             <div class="sw-text">${esc(r.text)}</div>
-            ${r.ko && s.showKo ? `<div class="sw-ko">${esc(r.ko)}</div>` : ''}
+            ${translationRow(r, s)}
             ${quoteCard(parent)}
             <div style="height:8px"></div>
         </div>
@@ -1566,11 +1623,11 @@ function settingsPage() {
     const tog = (k) => `<input type="checkbox" class="sw-switch" data-set="${k}" ${s[k] ? 'checked' : ''}>`;
     return `${navbar('설정')}
         <div class="sw-scroll sw-grouped">
-            ${group('동기화', `<div class="sw-cell link" data-act="sync">${sq('globe', '#30b0c7')}<span class="sw-cl"><span class="sw-lt">지금 동기화</span><small>${esc(owner)} · ${lastError ? esc(lastError) : dirty ? '저장 대기 중' : '최근 확인 ' + new Date(lastSync).toLocaleTimeString()}</small></span></div>`
-                + (skipped ? '<div class="sw-cell link" data-act="restore-legacy">기존 브라우저 자료 가져오기</div>' : ''), '같은 실리 계정으로 접속한 기기끼리 글과 계정을 공유해요.')}
+            ${skipped ? group('', '<div class="sw-cell link" data-act="restore-legacy">기존 브라우저 자료 가져오기</div>') : ''}
             ${group('', cell('power', s.enabled !== false ? '#34c759' : '#8e8e93', 'Switter 활성화', `<input type="checkbox" class="sw-switch" data-set="enabled" ${s.enabled !== false ? 'checked' : ''}>`), '끄면 자동 글·답글·좋아요·재게시·예약 답글 공개·알림·AI 요청이 모두 멈춰요. 글과 설정은 그대로 남고, 다시 켜면 멈춘 동안 밀린 일이 한꺼번에 오지 않아요. 창 닫기(X)와는 따로예요.')}
-            ${group('연결', cell('plug', '#5856d6', '연결 프로필', `<select data-set="profile">${opt('', '지금 연결 그대로', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`)
-                + `<div class="sw-cell link" data-go="inject">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">시스템 프롬프트 추가</span><small>${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length ? `${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length}개 켜짐` : '없음'}</small></span>${ic('chev', 'chev')}</div>`, '프로필의 API·모델만 쓰고, 프로필의 프리셋 프롬프트는 넣지 않아요. 넣고 싶은 지시는 시스템 프롬프트 추가에 적어 주세요.')}
+            ${group('연결', cell('plug', '#5856d6', '글 생성 모델', `<select data-set="profile">${opt('', '지금 연결 그대로', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`)
+                + cell('trans', '#5ac8fa', '번역 모델', `<select data-set="translationProfile">${opt('', '글 생성 모델과 동일', s.translationProfile)}${s.translationProfile && !profiles.some(p => p.id === s.translationProfile) ? opt(s.translationProfile, '프로필 다시 선택', s.translationProfile) : ''}${profiles.map(p => opt(p.id, p.name, s.translationProfile)).join('')}</select>`)
+                + `<div class="sw-cell link" data-go="inject">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">시스템 프롬프트 추가</span><small>${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length ? `${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length}개 켜짐` : '없음'}</small></span>${ic('chev', 'chev')}</div>`, '실리 연결 프로필의 API와 모델을 사용해요. 번역에는 원문과 번역 지시만 보내요.')}
             ${group('참고', cell('bubbles', '#34c759', '본편 최근 대화', `<input type="number" min="0" max="100" data-set="memoryMsgs" value="${s.memoryMsgs}">`, '개수 · 0이면 안 봐요')
                 + cell('book', '#a2845e', '캐릭터 로어북', tog('lore'), '카드에 연결된 로어북 · 늘 켜진 항목과 키워드 걸린 항목'), '{{user}}는 계정 설정에서 고른 페르소나 → 캐릭터에 연결된 페르소나 → 지금 페르소나 순서로 써요.')}
             ${group('올리기', cell('plane', '#007aff', '알아서 올리기', tog('auto'), '실리가 켜져 있을 때')
@@ -1847,9 +1904,7 @@ async function onClick(e) {
             if (dirty || drafting.size || planning.size) return toast('진행 중인 저장과 생성이 끝난 뒤 다시 시도해 주세요.');
             await lf().removeItem(migrationKey());
             return location.reload();
-        case 'sync':
-            await refresh(); render();
-            return toast(lastError || (dirty ? '저장 대기 중이에요.' : '동기화했어요.'));
+        case 'translate-again': return retryTranslation(d.id);
         case 'close': return closePanel();
         case 'home': return home();
         case 'pick': view.sheet = { t: 'pick' }; return render();
@@ -2095,7 +2150,6 @@ function restoreProfile() {
     setInterval(() => { tick(); if (panel && !panel.hidden && !view.sheet && !view.zoom && !panel.querySelector('textarea:focus,input:focus')) render(); }, 60_000);
     setTimeout(tick, 15_000);
     window.addEventListener('online', refresh);
-    setInterval(() => { if (!document.hidden && ready && (isOn() || (panel && !panel.hidden))) refresh(); }, 30000);
     setInterval(checkNotes, 20_000);
     try {
         ctx().registerSlashCommand?.('switter', () => { openPanel(); return ''; }, [], '– Switter 열기', true, true);
