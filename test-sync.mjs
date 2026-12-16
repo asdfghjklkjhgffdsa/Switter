@@ -120,6 +120,21 @@ try {
     await winner.writeDb();
     assert(!(await a.load()).accounts.A.busyUntil);
     console.log('PASS: concurrent desktop/mobile saves and single generation claim');
+    let partial = 0;
+    const flaky = createStore(headers, (path, opts) => {
+        if (path.endsWith('/switter-v2.json') && ++partial === 1) return new Response('{"schema":2');
+        return transport()(path, opts);
+    });
+    assert.equal((await flaky.load()).posts.length, 4);
+    assert.equal(partial, 2);
+    let reads = 0;
+    const damaged = createStore(headers, (path, opts) => {
+        if (path.endsWith('/switter-v2.json')) { reads++; return new Response('{'); }
+        return transport()(path, opts);
+    });
+    await assert.rejects(damaged.load(), SyntaxError);
+    assert.equal(reads, 3);
+    console.log('PASS: truncated response retry and persistent corruption stop');
     let offline = false;
     const local = new Map(), fail = client(local, true, (...args) => offline ? Promise.reject(Error('offline')) : transport()(...args));
     assert(await fail.loadDb(true));

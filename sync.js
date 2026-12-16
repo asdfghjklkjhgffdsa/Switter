@@ -101,7 +101,7 @@ export function createStore(headers, request = fetch) {
         const result = await post('upload', { name, data: encode(value) });
         if (result.path !== '/user/files/' + name) throw Error('저장 경로를 확인할 수 없어요.');
     }
-    async function read(name, poll = false) {
+    async function read(name, poll = false, attempt = 0) {
         const url = '/user/files/' + name;
         const res = await call(url, poll && lastTag ? { cache: 'default', headers: { 'If-None-Match': lastTag } } : {});
         if (res.status === 304 && poll) return undefined;
@@ -112,7 +112,16 @@ export function createStore(headers, request = fetch) {
             return null;
         }
         if (!res.ok) throw Error('서버 읽기 실패 ' + res.status);
-        const data = await res.json();
+        // A simultaneous atomic file replacement can change the length between
+        // Express stat and streaming. Never interpret a partial body as an empty DB.
+        let data;
+        try {
+            data = await res.json();
+        } catch (err) {
+            if (attempt >= 2 || !['SyntaxError', 'TypeError'].includes(err.name)) throw err;
+            await wait(60 * (attempt + 1) + Math.random() * 60);
+            return read(name, false, attempt + 1);
+        }
         if (!record(data) || data.owner !== owner || data.schema !== 2) throw Error('서버 파일 또는 계정이 달라요.');
         if (name === FILE) {
             data.db = validate(data.db);
@@ -132,6 +141,7 @@ export function createStore(headers, request = fetch) {
             if (i) await wait(220 + Math.random() * 450);
             if (!free(await read(LOCK))) continue;
             await put(INTENT, meta);
+            if ((await read(INTENT))?.token !== token) continue;
             if (!free(await read(LOCK))) continue;
             const until = now() + 40000;
             await put(LOCK, { ...meta, until });
@@ -142,7 +152,8 @@ export function createStore(headers, request = fetch) {
                 if (!next) return { db: current?.db, written: false };
                 const body = { schema: 2, owner, rev: id(), db: validate(next) };
                 await account();
-                if ((await read(LOCK))?.token !== token || now() + 18000 >= until) throw Error('저장 대기 시간이 지났어요.');
+                if ((await read(LOCK))?.token !== token) continue;
+                if (now() + 18000 >= until) throw Error('저장 대기 시간이 지났어요.');
                 await put(FILE, body);
                 const saved = await read(FILE);
                 if (saved.rev !== body.rev) throw Error('다른 기기에서 동시에 저장했어요.');
