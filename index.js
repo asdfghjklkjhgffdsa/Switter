@@ -398,7 +398,7 @@ async function loreFor(ch, scan, max = 2500) {
 }
 // ── 캐릭터끼리 관계: 프로필 → 관계에서 고름 (두 사람 같은 값) ──
 // 고르지 않았으면 카드에 상대 이름이 나올 때만 아는 사이로 봄
-const REL_TYPES = { family: ['가족', 'family'], close: ['친한 친구', 'close friend'], friend: ['친구', 'friend'], coworker: ['동료', 'colleague / teammate'], acq: ['아는 사이', 'acquaintance'], stranger: ['모르는 사이', 'stranger'], hostile: ['적대감', 'hostile — they dislike each other'] };
+const REL_TYPES = { family: ['가족', 'family'], close: ['친한 친구', 'best friend'], friend: ['친구', 'friend'], coworker: ['동료', 'colleague / teammate'], acq: ['아는 사이', 'acquaintance'], stranger: ['모르는 사이', 'stranger'], hostile: ['적대감', 'hostile — they dislike each other'] };
 const relKey = (a, b) => `${a}>${b}`;
 const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // 상대의 풀네임: 카드 이름에 성이 있으면 그대로, 없으면 상대 자기 카드에서 "이름 성" 꼴을 찾음
@@ -460,7 +460,7 @@ function knows(a, b) {
     if (t) return t !== 'stranger';
     return !!(fromCard(a, b) || fromCard(b, a));
 }
-// 프롬프트용: "close friend — (카드 문장)"
+// 프롬프트용: "best friend — (카드 문장)"
 function relLine(a, b) {
     const t = relType(a, b);
     const card = a !== 'me' && b !== 'me' ? fromCard(a, b) : '';
