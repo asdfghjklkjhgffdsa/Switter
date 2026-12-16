@@ -22,6 +22,10 @@ Write {{char}}'s activity on the app right now: 1 to 3 items, separated by a lin
 **{{char}}** @{{handle}} · {{clock}}
 post content
 [Link: optional title or URL]
+## Thread follow-up (an Original Post that continues one of {{char}}'s own posts)
+[Thread: #number]
+post content
+— only when that thing has a believable result or change by now (hours or days later). Stay consistent with what the thread already said and add what's new.
 ## Reply
 [Reply: @username]
 reply content
@@ -40,7 +44,8 @@ optional comment
 - Reply, Repost and Like only posts shown in [Timeline], naming their author's @username exactly. Never invent other accounts.
 - No [Media:] lines. Hashtags only if {{char}} would really use them.
 - What {{char}} posts comes from their life, personality and the main story, including {{user}} and their relationship — shared the way {{char}} would actually show it in public.
-- Don't repeat {{char}}'s recent posts or their wording.
+- Don't repeat {{char}}'s recent posts or their wording, and don't post again about the subjects in [Already posted about] — pick a different subject and angle.
+- Replies under {{char}}'s posts are things {{char}} has read. They can stay on {{char}}'s mind and color what comes next (mood, a jab, a subtweet, a follow-up), the way {{char}} would really take them — or be shrugged off, if that's {{char}}.
 - Current time where {{char}} lives: {{time}}.
 - {{lang}}
 - Output only the activity in this format. No notes, no explanations.`;
@@ -420,6 +425,7 @@ function timelineFor(key) {
     return db.posts.filter((p) => !p.parentId && p.by !== key && p.at <= now && now - p.at < 3 * 86400_000 && (p.text || p.repostOf))
         .sort((a, b) => b.at - a.at).slice(0, 8);
 }
+const threadOf = (p) => p.threadId || p.id;   // 같은 일을 이어 쓴 글 묶음 (첫 글 id)
 const excerpt = (p) => String(p.text || db.posts.find((x) => x.id === p.repostOf)?.text || '').replace(/\s+/g, ' ').slice(0, 140);
 // 인용한 글귀로 대상 글 찾기 (없으면 그 사람의 최근 글)
 function findPost(byKey, quote, pool) {
@@ -445,6 +451,7 @@ function parseActivity(raw) {
             if ((m = l.match(/^\[(Reply|Repost|Like)\s*:\s*@?([^\]\s]+)\s*\]/i))) { it.type = m[1].toLowerCase(); it.target = m[2]; const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
             else if ((m = l.match(/^\[Action\s*:\s*([^\]]+)\]$/i))) it.actions.push(m[1].trim());
             else if ((m = l.match(/^\[Link\s*:\s*([^\]]+)\]$/i))) it.link = m[1].trim();
+            else if ((m = l.match(/^\[Thread\s*:\s*#?(\d+)\s*\]/i))) { it.thread = Number(m[1]); const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
             else if (/^\[Media\s*:/i.test(l)) continue;
             else if (/^>/.test(l)) it.quote.push(l.replace(/^>\s*/, '').replace(/^["“]|["”]$/g, ''));
             else it.body.push(l);
@@ -460,7 +467,18 @@ async function draft(key, force = false) {
     if (!ch || !a) throw new Error('팔로우한 캐릭터만 글을 쓸 수 있어요');
     const story = await recentStory(key);
     const U = personaFor(key).name;
-    const mine = db.posts.filter((p) => p.by === key && !p.parentId && p.text).slice(-8);
+    const now0 = Date.now();
+    const ownAll = db.posts.filter((p) => p.by === key && !p.parentId && p.text && p.at <= now0).sort((x, y) => x.at - y.at);
+    const mine = ownAll.slice(-8);
+    const older = ownAll.slice(0, -8).filter((p) => now0 - p.at < 7 * 86400_000).slice(-20);
+    const ago = (t) => { const h = (now0 - t) / 3600_000; return h < 1 ? `${Math.max(1, Math.round(h * 60))}m ago` : h < 48 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`; };
+    const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${who(k).name}, ${relLine(key, k)})` : ' (stranger)'}`;
+    const under = (id) => db.posts.filter((r) => r.rootId === id && r.parentId && r.at <= now0).sort((x, y) => x.at - y.at).slice(-6);
+    const mineText = mine.map((p, i) => `#${i + 1} (${ago(p.at)}) ${p.text.replace(/\n/g, ' / ')}${under(p.id).map((r) => `\n   ↳ ${label(r.by)}: ${r.text.replace(/\n/g, ' / ')}`).join('')}`).join('\n');
+    // 남의 글에 내가 단 답글에 붙은 반응
+    const myReplies = db.posts.filter((r) => r.by === key && r.parentId && now0 - r.at < 3 * 86400_000);
+    const answered = myReplies.map((r) => ({ r, got: db.posts.filter((x) => x.parentId === r.id && x.by !== key && x.at <= now0) })).filter((x) => x.got.length).slice(-4)
+        .map(({ r, got }) => { const root = db.posts.find((p) => p.id === r.rootId); return `On ${root ? `${label(root.by)}'s post "${excerpt(root).slice(0, 80)}"` : 'a post'}, you replied: ${r.text}${got.map((g) => `\n   ↳ ${label(g.by)}: ${g.text}`).join('')}`; }).join('\n');
     const tl = timelineFor(key);
     const handle = (k) => who(k).handle;
     const scan = [story.slice(-2500), a.bio, mine.map((p) => p.text).join('\n'), tl.map(excerpt).join('\n')].join('\n');
@@ -478,7 +496,9 @@ async function draft(key, force = false) {
         persona.desc && `[${U} — the person ${ch.name} talks with in the main story]\n${fill(persona.desc, ch).slice(0, 1200)}`,
         `[${ch.name}'s account] @${a.handle}${a.home ? ` · lives in ${a.home}` : ''}\nBio: ${a.bio || '(empty)'}`,
         story && `[Recent events in ${ch.name}'s life — the main story]\n${story}`,
-        `[${ch.name}'s recent posts — don't repeat]\n${mine.map((p) => `- ${p.text}`).join('\n') || '(none yet)'}`,
+        `[${ch.name}'s recent posts (#number for a thread follow-up) and the replies under them — don't repeat]\n${mineText || '(none yet)'}`,
+        older.length && `[Already posted about this week — pick something else]\n${older.map((p) => `- ${excerpt(p).slice(0, 70)}`).join('\n')}`,
+        answered && `[Replies to ${ch.name}'s replies on others' posts]\n${answered}`,
         tl.length && `[Timeline — recent posts by others]\n${tl.map((p) => `@${handle(p.by)} (${who(p.by).name}${knows(key, p.by) ? `, ${relLine(key, p.by)}` : ''}): ${excerpt(p)}`).join('\n')}`,
     ].filter(Boolean).join('\n\n');
     const raw = await llm(sys, user, 900, 0.95);
@@ -516,7 +536,8 @@ async function draft(key, force = false) {
             continue;
         }
         if (!body) continue;
-        const post = { id: uid(), by: key, text: body, ko: '', link: it.link.slice(0, 200), at: (t += 1000), likes: Math.round((a.followers || 100) * rand(0.01, 0.08)) };
+        const prev = it.thread && mine[it.thread - 1];
+        const post = { id: uid(), by: key, text: body, ko: '', link: it.link.slice(0, 200), at: (t += 1000), likes: Math.round((a.followers || 100) * rand(0.01, 0.08)), ...(prev ? { threadId: threadOf(prev) } : {}) };
         db.posts.push(post); made.push(post);
     }
     if (!made.length && !items.some((it) => it.type === 'like') && !bioDone) return null;
@@ -577,7 +598,8 @@ async function planReplies(post) {
     const posterInfo = post.by === 'me' ? `@${poster.handle} (${poster.name}) — the poster${db.me.bio ? ` (bio: "${db.me.bio}")` : ''}` : `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\n${cardText(posterCh, 1200)}`;
     const sys = REPLIES.replace('{{backs}}', backs ? String(backs) : 'none');
     const shown = post.text || excerpt(post);
-    const user = `[The people]\n${posterInfo}\n\n${keys.map(block).join('\n\n')}\n\n[The post by @${poster.handle}]\n${shown}`;
+    const earlier = post.threadId ? db.posts.filter((p) => p.id !== post.id && !p.parentId && threadOf(p) === post.threadId && p.at < post.at).sort((x, y) => x.at - y.at).map((p) => `- ${p.text}`).join('\n') : '';
+    const user = `[The people]\n${posterInfo}\n\n${keys.map(block).join('\n\n')}${earlier ? `\n\n[Earlier posts in this thread by @${poster.handle}]\n${earlier}` : ''}\n\n[The post by @${poster.handle}]\n${shown}`;
     const j = await askJSON(sys, user, 1000, 0.85, 'replies');
     let t = Date.now();
     const out = [];
@@ -902,16 +924,22 @@ function homePage() {
         <button class="sw-fab" data-act="pick" title="글 쓰기">${ic('plus')}</button>`;
 }
 
+function threadPosts(id) {
+    const p = db.posts.find((x) => x.id === id);
+    if (!p) return [];
+    const tid = threadOf(p);
+    return db.posts.filter((x) => !x.parentId && visible(x) && threadOf(x) === tid).sort((a, b) => a.at - b.at);
+}
 function threadPage(id) {
-    const root = db.posts.find((p) => p.id === id);
-    if (!root) return navbar('게시물') + '<div class="sw-empty">글이 없어요</div>';
-    const replies = repliesUnder(root.id).sort((a, b) => a.at - b.at);
+    const posts = threadPosts(id);
+    if (!posts.length) return navbar('스레드') + '<div class="sw-empty">글이 없어요</div>';
     const target = view.replyTo && db.posts.find((p) => p.id === view.replyTo);
-    return `${navbar('게시물')}
+    return `${navbar('스레드')}
         <div class="sw-scroll">
-            ${postRow(root, { inThread: true })}
-            <div class="sw-line"></div>
-            ${replies.map(replyRow).join('')}
+            ${posts.map((p, i) => {
+                const replies = repliesUnder(p.id).sort((a, b) => a.at - b.at);
+                return postRow(p, { inThread: true, lineBelow: i < posts.length - 1 && !replies.length }) + (replies.length ? replies.map(replyRow).join('') + '<div class="sw-line"></div>' : i === posts.length - 1 ? '<div class="sw-line"></div>' : '');
+            }).join('')}
             <div style="height:20px"></div>
         </div>
         <div class="sw-composer">
@@ -1138,14 +1166,15 @@ async function onClick(e) {
     }
     if (d.del) {
         if (!confirm('이 글을 지울까요? (답글도 같이 지워져요)')) return;
-        const wasRoot = top_().t === 'thread' && top_().id === d.del;
+        const th = top_().t === 'thread' ? threadPosts(top_().id) : [];
+        if (th.some((p) => p.id === d.del) && top_().id === d.del) { const rest = th.find((p) => p.id !== d.del); if (rest) top_().id = rest.id; }
         removePost(d.del);
-        return wasRoot ? back() : render();
+        return top_().t === 'thread' && !threadPosts(top_().id).length ? back() : render();
     }
     if (d.reply) {
         const p = db.posts.find((x) => x.id === d.reply);
         if (top_().t !== 'thread') go({ t: 'thread', id: p?.rootId || d.reply });
-        view.replyTo = top_().id === d.reply ? null : d.reply;
+        view.replyTo = threadPosts(top_().id).at(-1)?.id === d.reply ? null : d.reply;
         render(); panel.querySelector('#sw-reply')?.focus(); return;
     }
     if (d.edit) { view.sheet = { t: 'edit', key: d.edit }; view.ideas = []; view.replyOpen = false; return render(); }
@@ -1206,7 +1235,7 @@ async function onClick(e) {
             const v = box.value.trim();
             if (!v) return;
             box.value = '';
-            const target = view.replyTo || top_().id;
+            const target = view.replyTo || threadPosts(top_().id).at(-1)?.id || top_().id;
             view.replyTo = null;
             return userReply(target, v).catch((err) => toast(`답을 못 받았어요: ${err.message}`));
         }
@@ -1227,7 +1256,7 @@ async function onClick(e) {
             db.posts = []; saveDb(); return render();
     }
     if (d.open && !e.target.closest('a,button,input,textarea')) {
-        if (top_().t === 'thread' && top_().id === d.open) return;
+        if (top_().t === 'thread' && threadPosts(top_().id).some((p) => p.id === d.open)) return;
         return go({ t: 'thread', id: d.open });
     }
 }
