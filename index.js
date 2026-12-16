@@ -17,6 +17,7 @@ const lf = () => SillyTavern.libs?.localforage || window.localforage;
 const DEFAULT_POST_PROMPT = `Show who {{char}} is online purely through their public social media activity. Posts, replies, reposts, and silent reactions like likes — each one reveals {{char}}'s tone, platform habits, which account they use, and what they choose to share.`;
 
 // 우리 확장 형식 (프롬프트 뒤에 항상 붙음: 이 형식이라야 화면에 올라감)
+const PERSPECTIVE = "Use each character's own knowledge and relationships. Only assume shared history when established. The user's SNS account is a separate person from any main-story persona.";
 const APP_RULES = `# Format
 Write {{char}}'s activity on the app right now — whatever {{char}} would naturally do: 1 to 3 items, separated by a line with only ***.
 ## Original Post
@@ -42,7 +43,8 @@ optional comment
 - Reply, Repost and Like only posts shown in [Timeline], using that post's #number and its author's @username exactly. Never invent other accounts. Don't reply to posts marked "no reply".
 - Strangers only know each other through publicly available information (name, @username, bio, posts). If {{char}}'s own notes mention someone with the same first name as a stranger, that's a different person.
 - No [Media:] lines. Hashtags only if {{char}} would really use them.
-- Use only information available to {{char}}. Don't repeat what {{char}} already posted.
+- ${PERSPECTIVE}
+- Don't repeat what {{char}} already posted.
 - {{timeline}}
 - {{lang}}
 - Output only the activity in this format. No notes, no explanations.`;
@@ -854,7 +856,8 @@ async function draft(key, force = false, job = null) {
     const mine = ownAll.slice(-8);
     const older = ownAll.slice(0, -8).filter((p) => now0 - p.at < 7 * 86400_000).slice(-20);
     const ago = (t) => { const h = (now0 - t) / 3600_000; return h < 1 ? `${Math.max(1, Math.round(h * 60))}m ago` : h < 48 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`; };
-    const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${who(k).name}, ${relLine(key, k)})` : ` (${who(k).name}, stranger)`}`;
+    const display = k => who(k).name + (k === 'me' ? " — user's SNS account" : '');
+    const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${display(k)}, ${relLine(key, k)})` : ` (${display(k)}, stranger)`}`;
     const st = stamp(key);
     const under = (id) => db.posts.filter((r) => r.rootId === id && r.parentId && r.at <= now0).sort((x, y) => x.at - y.at).slice(-6);
     const mineText = mine.map((p, i) => `#${i + 1} (${ago(p.at)}) ${p.text.replace(/\n/g, ' / ')}${under(p.id).map((r) => `\n   ↳ ${label(r.by)}: ${r.text.replace(/\n/g, ' / ')}`).join('')}`).join('\n');
@@ -883,7 +886,7 @@ async function draft(key, force = false, job = null) {
         `[${ch.name}'s recent posts (#number for a thread follow-up) and the replies under them — don't repeat]\n${mineText || '(none yet)'}`,
         older.length && `[Already posted about this week — pick something else]\n${older.map((p) => `- ${excerpt(p).slice(0, 70)}`).join('\n')}`,
         answered && `[Replies to ${ch.name}'s replies on others' posts]\n${answered}`,
-        tl.length && `[Timeline — recent posts by others]\n${tl.map((p, i) => `#${i + 1} @${handle(p.by)} (${who(p.by).name}, ${knows(key, p.by) ? relLine(key, p.by) : `stranger${p.by === 'me' ? '' : ''} — only their public profile${p.by === 'me' && db.me.bio ? ` (bio: "${db.me.bio}")` : p.by !== 'me' && db.accounts[p.by]?.bio ? ` (bio: "${db.accounts[p.by].bio}")` : ''}`})${canReply.has(p.id) ? '' : ' [no reply]'}: ${excerpt(p)}`).join('\n')}`,
+        tl.length && `[Timeline — recent posts by others]\n${tl.map((p, i) => `#${i + 1} @${handle(p.by)} (${display(p.by)}, ${knows(key, p.by) ? relLine(key, p.by) : `stranger${p.by === 'me' ? '' : ''} — only their public profile${p.by === 'me' && db.me.bio ? ` (bio: "${db.me.bio}")` : p.by !== 'me' && db.accounts[p.by]?.bio ? ` (bio: "${db.accounts[p.by].bio}")` : ''}`})${canReply.has(p.id) ? '' : ' [no reply]'}: ${excerpt(p)}`).join('\n')}`,
     ].filter(Boolean).join('\n\n');
     const alive = () => still(key, st) && isOn() && (!job || (drafting.get(key) === job && db.accounts[key]?.job === job.id && !job.ctrl.signal.aborted));
     const raw = await llm(sys, user, 900, 0.95, { signal: job?.ctrl.signal });
@@ -944,6 +947,7 @@ async function draft(key, force = false, job = null) {
 
 // ───────────────────────── 답글 ─────────────────────────
 const REPLIES = `Write the replies that appear under this post on a short-post app (like Twitter), in the posters' own world.
+- ${PERSPECTIVE}
 - Each person listed (other than the poster) decides whether and how they would naturally reply — at most once — true to their personality, knowledge and relationship with the poster. Then the poster may answer {{backs}}, if and how they naturally would.
 - Strangers only know each other through publicly available information (name, @username, bio, this post and thread). If someone's own notes mention a person with the same first name as the poster, that's a different person.
 - Each person writes in their own language (shown with each person), under 280 characters. Only public-facing replies.
@@ -987,7 +991,7 @@ async function makeReplies(post) {
     const custom = settings().postPrompt ? '\n\n' + settings().postPrompt.replace(/\{\{char\}\}/g, who(post.by).name).replace(/\{\{user\}\}/g, personaFor(post.by).name).replace(/\{\{handle\}\}/g, who(post.by).handle) : '';
     const self = async (k, how, scan) => { const ch = charByKey(k), l = await lore(k, scan); return `### @${db.accounts[k].handle} (${ch.name}) — writes in ${langOf(k)}${how}\n${cardText(ch)}${l ? `\nBackground: ${l}` : ''}`; };
     const posterSelf = async (people) => {
-        if (mePost) return `${pubInfo('me')} — the poster`;
+        if (mePost) return `${pubInfo('me')} — the poster (user's SNS account)`;
         const sees = people.map((k) => `- @${db.accounts[k].handle} (${who(k).name}): ${knows(post.by, k) ? relLine(post.by, k) : 'a stranger — never met, only their public profile: ' + pubInfo(k)}`).join('\n');
         const l = await lore(post.by, `${post.text || ''}\n${people.filter((k) => knows(post.by, k)).map((k) => who(k).name).join(' ')}`);
         return `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\nHow ${poster.name} sees the people replying:\n${sees}\n${cardText(posterCh)}${l ? `\nBackground: ${l}` : ''}`;
@@ -1030,7 +1034,7 @@ async function makeReplies(post) {
         const backsB = got.filter((x) => backTo.includes(x.by));
         if (backsB.length) {
             const u2 = `[The people]\n${await posterSelf(backsB.map((x) => x.by))}\n\n${postPart}\n\n[Replies from strangers — you only know their public profiles]\n${backsB.map((x, i) => `${i + 1}. ${pubInfo(x.by)}: ${x.text}`).join('\n')}`;
-            const j2 = await askJSON(`Write the poster's replies back to these strangers on a short-post app (like Twitter). For each reply, the poster decides whether and how they would naturally answer, true to their personality. Strangers only know each other through publicly available information. In the poster's language, under 280 characters. Leave out anyone they wouldn't answer.\nAnswer with JSON only: {"replies":[{"by":"${poster.handle}","to":1,"text":""}]}`, u2, 600, 0.85, 'replies').catch(() => ({}));
+            const j2 = await askJSON(`Write the poster's replies back to these strangers on a short-post app (like Twitter). ${PERSPECTIVE} For each reply, the poster decides whether and how they would naturally answer, true to their personality. Strangers only know each other through publicly available information. In the poster's language, under 280 characters. Leave out anyone they wouldn't answer.\nAnswer with JSON only: {"replies":[{"by":"${poster.handle}","to":1,"text":""}]}`, u2, 600, 0.85, 'replies').catch(() => ({}));
             for (const r of (Array.isArray(j2.replies) ? j2.replies : [])) {
                 const tgt = backsB[Number(r.to) - 1];
                 const text = String(r.text || '').trim();
@@ -1056,8 +1060,8 @@ async function makeReplies(post) {
 }
 
 // 내가 답글을 달면: 그 글(답글)의 주인이 답함
-const ANSWER = `You are {{name}} (@{{handle}}) on a short-post app (like Twitter) in your own world. Someone replied to you. Stay true to {{name}}'s personality, knowledge and relationships, and use only information available to them. Decide whether and how {{name}} would naturally respond.
-- {{who}}
+const ANSWER = `You are {{name}} (@{{handle}}) on a short-post app (like Twitter) in your own world. Someone replied to you. ${PERSPECTIVE} Decide whether and how {{name}} would naturally respond.
+- User's SNS account: {{who}}
 - Stay consistent with what you said before in this thread.
 - Their reply may be written in Korean, but treat it exactly as if they wrote in your language. Never mention, notice or react to Korean, translation or what language anyone uses, and never echo or translate their words back.
 - In {{lang}}, under 280 characters, public-facing only.

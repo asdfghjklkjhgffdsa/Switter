@@ -64,7 +64,7 @@ function client(data = new Map(), accept = true, backend = transport()) {
         },
     };
     return Function(...Object.keys(stubs), code + `
-        return { api: ctx(), settings, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
+        return { api: ctx(), settings, makeReplies, draft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
             close: () => clearTimeout(saveTimer) };
     `)(...Object.values(stubs));
 }
@@ -217,6 +217,38 @@ try {
     assert.equal(reopened.get().posts.length, 2);
     assert.equal(reopened.get().posts[1].ko, '안녕');
     console.log('PASS: generation vs translation routing, no fallback, retry once, persistence');
+    const actors = [{ avatar: 'A', name: 'Alex', description: 'Friend of {{user}}' }, { avatar: 'B', name: 'Blair', description: 'Knows {{user}}' }];
+    model.api.characters = actors;
+    model.api.powerUserSettings = { personas: { p: 'Alice', q: 'Sam' } };
+    Object.assign(model.settings(), { profile: 'author', inject: [], memoryMsgs: 0, lore: false });
+    const mine = { ...post('mine'), text: '@alex @blair hello' };
+    Object.assign(model.get(), { me: { name: 'Alice', handle: 'social' }, posts: [mine],
+        accounts: { A: { name: 'Alex', handle: 'alex', persona: 'p' }, B: { name: 'Blair', handle: 'blair', persona: 'q' } },
+        rels: { 'A>me': 'friend' } });
+    const prompts = [];
+    model.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+        prompts.push(messages);
+        return { content: '{"replies":[]}' };
+    };
+    await model.makeReplies(mine);
+    assert.equal(prompts.length, 1);
+    const [system, user] = prompts[0];
+    assert.match(system.content, /separate person from any main-story persona/);
+    assert.match(user.content, /@social .*user's SNS account/);
+    assert.match(user.content, /Friend of Alice/);
+    assert.match(user.content, /Knows Sam/);
+    assert.match(user.content, /Blair.*stranger/);
+    model.get().accounts.B.persona = 'p';
+    await model.makeReplies(mine);
+    assert.match(prompts[1][1].content, /Knows Alice/);
+    model.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+        prompts.push(messages);
+        throw Error('stop before posting');
+    };
+    await assert.rejects(model.draft('A'), /stop before posting/);
+    assert.match(prompts[2][0].content, /separate person from any main-story persona/);
+    assert.match(prompts[2][1].content, /@social .*user's SNS account/);
+    console.log('PASS: independent SNS identity, distinct and shared personas, one reply request');
 } finally {
     http.close();
     rmSync(root, { recursive: true, force: true });
