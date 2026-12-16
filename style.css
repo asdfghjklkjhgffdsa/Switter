@@ -319,3 +319,15 @@
     .swn-app .sw-logo { color: #fff; }
     .swn-name, .swn-time { color: rgba(235, 235, 245, .6); }
 }
+
+/* 시스템 프롬프트 추가 */
+#switter-panel .sw-inj { margin-bottom: 12px; }
+#switter-panel .sw-prompt.small { min-height: 90px; }
+#switter-panel .sw-injrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 0.5px solid var(--line); padding-top: 8px; margin-top: 6px; font-size: 12px; color: var(--sub); }
+#switter-panel .sw-injrow select { max-width: 130px; }
+#switter-panel .sw-injrow input[type="number"] { width: 48px; }
+#switter-panel .sw-injrow label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+#switter-panel .sw-injrow .sw-switch { margin-left: auto; }
+#switter-panel .sw-textbtn.danger { color: #ff3b30; }
+/* 내 프사 */
+#switter-panel .sw-meav { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 0 14px; }

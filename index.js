@@ -27,21 +27,19 @@ post content
 post content
 — only when that thing has a believable result or change by now (hours or days later). Stay consistent with what the thread already said and add what's new.
 ## Reply
-[Reply: @username]
+[Reply: #number @username]
 reply content
-> excerpt of the post being replied to
 ## Repost
-[Repost: @username]
+[Repost: #number @username]
 optional comment
-> excerpt of the reposted post
 ## Like
-[Like: @username]
-> excerpt of the liked post
+[Like: #number @username]
 ## Bio (optional, at most once)
 [Action: Updated bio | "new bio"] — only if {{char}} would really change their bio now (their life or mood changed). The bio is {{char}}'s own self-introduction in their own words, not a description of them. Most of the time, leave the bio alone.
 # Rules
 - Only public-facing, platform-native content a standard user could see.
-- Reply, Repost and Like only posts shown in [Timeline], naming their author's @username exactly. Never invent other accounts.
+- Reply, Repost and Like only posts shown in [Timeline], using that post's #number and its author's @username exactly. Never invent other accounts. Don't reply to posts marked "no reply".
+- Someone marked "stranger" is a random account to {{char}}: {{char}} only knows what's public (their name, @username, bio, posts). React to that however {{char}} would — tease, argue, flirt, ignore — but never act like they've met or know private things about them. If {{char}}'s own notes mention someone with the same first name, that's a different person.
 - No [Media:] lines. Hashtags only if {{char}} would really use them.
 - What {{char}} posts comes from their life, personality and the main story, including {{user}} and their relationship — shared the way {{char}} would actually show it in public.
 - Don't repeat {{char}}'s recent posts or their wording, and don't post again about the subjects in [Already posted about] — pick a different subject and angle.
@@ -63,20 +61,40 @@ const DEFAULTS = {
     theme: 'auto',         // auto | light | dark
     postPrompt: '',        // '' = 기본 프롬프트
     trPrompt: '',          // '' = 기본 번역 프롬프트
+    inject: [],            // 추가 시스템 프롬프트 [{ id, text, pos: before|after|depth, depth, order, on }]
 };
 
 // ───────────────────────── 저장 ─────────────────────────
 let db = { accounts: {}, posts: [], rels: {}, me: { name: '', handle: '', bio: '' } };
 let saveTimer = null;
+let loadFailed = false;   // 불러오기 실패: 빈 데이터로 원래 것을 덮어쓰지 않음
+let gen = 0;              // 글 모두 지우기 등으로 올라감 → 그 전에 시작한 생성은 버림
 async function loadDb() {
-    try {
-        const v = await lf().getItem(STORE_KEY);
-        if (v && typeof v === 'object') db = { accounts: {}, posts: [], rels: {}, me: { name: '', handle: '', bio: '' }, ...v };
-    } catch (e) { console.warn('[Switter] 불러오기 실패', e); }
+    for (let i = 0; i < 3; i++) {
+        try {
+            const v = await lf().getItem(STORE_KEY);
+            if (v && typeof v === 'object') db = { accounts: {}, posts: [], rels: {}, me: { name: '', handle: '', bio: '' }, ...v };
+            loadFailed = false;
+            return;
+        } catch (e) { console.warn('[Switter] 불러오기 실패', e); loadFailed = true; await new Promise((r) => setTimeout(r, 500)); }
+    }
+    toast('Switter 데이터를 못 불러왔어요. 새로고침해 주세요. (원래 데이터는 그대로 둬요)');
+}
+let saving = Promise.resolve(), saveFails = 0;
+function writeDb() {
+    if (loadFailed) return Promise.resolve();
+    clearTimeout(saveTimer); saveTimer = null;
+    const snap = JSON.parse(JSON.stringify(db));   // 순서대로 하나씩 (늦게 끝난 옛 저장이 새 것을 덮지 않게)
+    saving = saving.then(() => lf().setItem(STORE_KEY, snap)).then(() => { saveFails = 0; }, (e) => {
+        console.warn('[Switter] 저장 실패', e);
+        if (++saveFails <= 3) saveTimer = setTimeout(writeDb, 1000 * saveFails);
+        else toast('Switter 저장에 실패했어요. 브라우저 저장 공간을 확인해 주세요.');
+    });
+    return saving;
 }
 function saveDb() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => lf().setItem(STORE_KEY, db).catch((e) => console.warn('[Switter] 저장 실패', e)), 300);
+    saveTimer = setTimeout(writeDb, 300);
 }
 function settings() {
     const all = ctx().extensionSettings;
@@ -104,7 +122,10 @@ const meHandle = () => db.me.handle || (meName().toLowerCase().replace(/[^a-z0-9
 const cleanHandle = (h) => String(h || '').toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_.]/g, '').slice(0, 20);
 function parseJSON(raw) {
     const t = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```(?:json)?/gi, '');
-    const a = t.indexOf('{'), b = t.lastIndexOf('}');
+    const a = t.indexOf('{'), b = t.lastIndexOf('}'), la = t.indexOf('[');
+    if (la >= 0 && (a < 0 || la < a)) {   // [ ... ] 로만 답한 경우 (답글 목록)
+        try { const arr = JSON.parse(t.slice(la, t.lastIndexOf(']') + 1)); if (Array.isArray(arr)) return { replies: arr, handles: arr }; } catch { /* 아래로 */ }
+    }
     if (a < 0 || b <= a) return {};
     try { return JSON.parse(t.slice(a, b + 1)); } catch { return {}; }
 }
@@ -139,7 +160,22 @@ function cardText(ch, max = 3000) {
     const parts = [ch.description, ch.personality, ch.scenario].map((x) => fill(x, ch).trim()).filter(Boolean);
     return parts.join('\n\n').slice(0, max);
 }
-const avatarUrl = (key) => (key === 'me' ? personaAvatar() : ctx().getThumbnailUrl('avatar', key));
+const avatarUrl = (key) => (key === 'me' ? db.me.avatar || personaAvatar() : ctx().getThumbnailUrl('avatar', key));
+// 사진을 256px 정사각형으로 줄여서 저장 (브라우저 저장소)
+function shrinkImage(file) {
+    return new Promise((ok, no) => {
+        const img = new Image();
+        img.onload = () => {
+            const n = 256, cv = document.createElement('canvas'); cv.width = cv.height = n;
+            const sz = Math.min(img.naturalWidth, img.naturalHeight);
+            cv.getContext('2d').drawImage(img, (img.naturalWidth - sz) / 2, (img.naturalHeight - sz) / 2, sz, sz, 0, 0, n, n);
+            URL.revokeObjectURL(img.src);
+            ok(cv.toDataURL('image/jpeg', 0.85));
+        };
+        img.onerror = () => no(new Error('사진을 못 읽었어요'));
+        img.src = URL.createObjectURL(file);
+    });
+}
 function personaAvatar() {
     const a = user_avatar || '';
     return a ? ctx().getThumbnailUrl('persona', a) : '';
@@ -157,11 +193,49 @@ function keyByHandle(h) {
     if (x === meHandle().toLowerCase()) return 'me';
     return Object.keys(db.accounts).find((k) => db.accounts[k].handle.toLowerCase() === x) || null;
 }
+// 아이디 중복 (대소문자 무시, 내 계정 포함). except = 자기 자신
+function handleTaken(h, except) {
+    const x = cleanHandle(h);
+    if (!x) return false;
+    if (except !== 'me' && x === meHandle().toLowerCase()) return true;
+    return Object.keys(db.accounts).some((k) => k !== except && String(db.accounts[k].handle || '').toLowerCase() === x);
+}
+function freeHandle(h, except) {
+    let x = cleanHandle(h) || 'user', i = 2;
+    const base = x.slice(0, 17);
+    while (handleTaken(x, except)) x = `${base}${i++}`;
+    return x;
+}
 
 // ───────────────────────── 모델 호출 ─────────────────────────
 let mainBusy = false;   // 본편 답장 만드는 중에는 알아서 올리기 쉼
 let queue = Promise.resolve();
-function llm(system, user, len = 700, temp) {
+// 추가 시스템 프롬프트: 시스템 맨 앞 / 시스템 맨 뒤 / 내용 안 깊이 N (끝에서 N번째 묶음 앞). 같은 자리는 순서 작은 것부터
+function withInject(system, user) {
+    const list = (settings().inject || []).filter((x) => x && x.on !== false && String(x.text || '').trim())
+        .map((x, i) => ({ ...x, i })).sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0) || a.i - b.i);
+    if (!list.length) return [system, user];
+    const txt = (pos) => list.filter((x) => (x.pos || 'after') === pos).map((x) => String(x.text).trim());
+    const before = txt('before'), after = txt('after');
+    let sys = [...before, system, ...after].join('\n\n');
+    const deep = list.filter((x) => x.pos === 'depth');
+    let usr = user;
+    if (deep.length) {
+        const parts = String(user).split(/\n\n(?=\[)/);
+        const at = new Map();
+        for (const x of deep) {
+            const d = Math.max(0, Math.min(parts.length, Math.round(Number(x.depth) || 0)));
+            const idx = parts.length - d;
+            at.set(idx, [...(at.get(idx) || []), String(x.text).trim()]);
+        }
+        const out = [];
+        for (let i = 0; i <= parts.length; i++) { if (at.has(i)) out.push(...at.get(i)); if (i < parts.length) out.push(parts[i]); }
+        usr = out.join('\n\n');
+    }
+    return [sys, usr];
+}
+function llm(system, user, len = 700, temp, { raw = false } = {}) {
+    if (!raw) [system, user] = withInject(system, user);
     // 한 번에 하나씩 (본편 연결을 같이 쓰니까)
     // 생각하는 모델은 생각에 토큰을 먼저 써서 짧게 주면 빈 답이 옴 → 넉넉히, 비면 한 번 더 길게
     const run = async () => {
@@ -207,17 +281,29 @@ const DEFAULT_TR_PROMPT = `Translate posts and replies from a short-post app (li
 - Translate the meaning and feeling, not word by word. Don't add, drop or soften anything.
 - Keep @usernames, #hashtags, emoji, URLs and people's names exactly as written.`;
 const TR_FORMAT = `Input lines are numbered; " / " marks a line break. Output the same numbers, one translated line each (keep " / " for line breaks), nothing else.`;
+function readTr(raw, todo) {
+    const t = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```[a-z]*\n?/gi, '');
+    let cur = null;
+    const got = new Map();
+    for (const line0 of t.split('\n')) {
+        const line = line0.replace(/\*\*/g, '').trim();
+        if (!line) continue;
+        const m = line.match(/^(?:\[(\d+)\]|(\d+)\s*[.):：\-]|#(\d+)[.:]?)\s*(.*)$/);
+        if (m) { cur = Number(m[1] || m[2] || m[3]); got.set(cur, m[4].trim()); }
+        else if (cur && got.has(cur)) got.set(cur, `${got.get(cur)} / ${line}`);   // 줄을 나눠 답한 경우
+    }
+    if (!got.size && todo.length === 1 && /[가-힣]/.test(t)) got.set(1, t.trim());   // 번호 없이 한 줄만
+    for (const [n, v] of got) { const x = todo[n - 1]; if (x && v && /[가-힣]/.test(v)) x.ko = v.replace(/^["“]|["”]$/g, '').replace(/ \/ /g, '\n').trim(); }
+}
 async function translate(items) {
-    const todo = items.filter((x) => x.text && needKo(x.by) && !koOnly(x.text));
-    if (!todo.length) return;
-    try {
-        const raw = await llm((settings().trPrompt || DEFAULT_TR_PROMPT) + '\n\n' + TR_FORMAT, todo.map((x, i) => `${i + 1}. ${x.text.replace(/\n/g, ' / ')}`).join('\n'), Math.max(600, 300 + todo.reduce((n, x) => n + x.text.length, 0) * 3), 0.3);
-        for (const line of raw.split('\n')) {
-            const m = line.match(/^\s*(\d+)[.)]\s*(.+)$/);
-            const x = m && todo[Number(m[1]) - 1];
-            if (x) x.ko = m[2].trim().replace(/ \/ /g, '\n');
-        }
-    } catch (e) { console.warn('[Switter] 번역 실패', e); }
+    let todo = items.filter((x) => x.text && !x.ko && needKo(x.by) && !koOnly(x.text));
+    for (let i = 0; i < 2 && todo.length; i++) {
+        try {
+            const raw = await llm((settings().trPrompt || DEFAULT_TR_PROMPT) + '\n\n' + TR_FORMAT, todo.map((x, j) => `${j + 1}. ${x.text.replace(/\n/g, ' / ')}`).join('\n'), Math.max(600, 300 + todo.reduce((n, x) => n + x.text.length, 0) * 3), 0.3, { raw: true });
+            readTr(raw, todo);
+        } catch (e) { console.warn('[Switter] 번역 실패', e); }
+        todo = todo.filter((x) => !x.ko);   // 빠진 것만 한 번 더
+    }
 }
 
 // ───────────────────────── 본편 기억 (읽기만) ─────────────────────────
@@ -225,13 +311,14 @@ const storyCache = new Map();   // key → { at, text }
 async function recentStory(key) {
     const n = Number(settings().memoryMsgs) || 0;
     const ch = charByKey(key);
-    if (!ch) return '';
+    if (!ch || n <= 0) return '';
     const c = ctx();
     let msgs = null;
     if (c.characterId !== undefined && c.characters[c.characterId]?.avatar === key && !c.groupId) {
         msgs = c.chat;
     } else {
-        const hit = storyCache.get(key + '#' + n);
+        const ck = `${key}#${ch.chat}#${n}`;
+        const hit = storyCache.get(ck);
         if (hit && Date.now() - hit.at < 10 * 60_000) return hit.text;
         if (!ch.chat) return '';
         try {
@@ -242,12 +329,11 @@ async function recentStory(key) {
             msgs = r.ok ? await r.json() : [];
         } catch { msgs = []; }
     }
-    if (n <= 0) return '';
     const U = personaFor(key).name;
     const lines = (msgs || []).filter((m) => m && typeof m.mes === 'string' && !m.is_system).slice(-n)
         .map((m) => `${m.is_user ? m.name || U : m.name || ch.name}: ${m.mes.replace(/\s+/g, ' ').slice(0, 500)}`);
     const text = lines.join('\n').slice(-6000);
-    storyCache.set(key + '#' + n, { at: Date.now(), text });
+    if (!(c.characterId !== undefined && c.characters[c.characterId]?.avatar === key && !c.groupId)) storyCache.set(`${key}#${ch.chat}#${n}`, { at: Date.now(), text });
     return text;
 }
 
@@ -315,20 +401,57 @@ async function loreFor(ch, scan, max = 2500) {
 const REL_TYPES = { family: ['가족', 'family'], close: ['친한 친구', 'close friend'], friend: ['친구', 'friend'], coworker: ['동료', 'colleague / teammate'], acq: ['아는 사이', 'acquaintance'], stranger: ['모르는 사이', 'stranger'], hostile: ['적대감', 'hostile — they dislike each other'] };
 const relKey = (a, b) => `${a}>${b}`;
 const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// 상대의 풀네임: 카드 이름에 성이 있으면 그대로, 없으면 상대 자기 카드에서 "이름 성" 꼴을 찾음
+const CJK = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+const fullNameCache = new Map();
+function fullNameOf(ch) {
+    const name = String(ch.name || '').trim();
+    if (CJK.test(name)) return name.length >= 3 ? name : '';   // 한·중·일 이름: 세 글자 이상 통째로만
+    const parts = name.split(/\s+/);
+    if (parts.length >= 2) return name;
+    if (fullNameCache.has(ch.avatar)) return fullNameCache.get(ch.avatar);
+    const text = [ch.description, ch.personality, ch.scenario].join('\n');
+    const cnt = new Map();
+    for (const m of text.matchAll(new RegExp(`\\b${reEsc(name)}\\s+([A-Z][a-z]{2,})\\b`, 'g'))) cnt.set(m[1], (cnt.get(m[1]) || 0) + 1);
+    const best = [...cnt.entries()].sort((x, y) => y[1] - x[1])[0];
+    const full = best ? `${name} ${best[0]}` : '';
+    fullNameCache.set(ch.avatar, full);
+    return full;
+}
+// a의 카드에 b가 (동명이인이 아닌) 같은 사람으로 나오는 문장. 같은 사람인지 모르면 ''
 function fromCard(a, b) {
     const ca = charByKey(a), cb = charByKey(b);
     if (!ca || !cb) return '';
-    const first = cb.name.trim().split(/\s+/)[0];
-    if (first.length < 2) return '';
+    const full = fullNameOf(cb);
+    if (!full) return '';
     const text = fill([ca.description, ca.personality, ca.scenario].join('\n'), ca);
-    const re = new RegExp(`(^|[^A-Za-z])${reEsc(first)}(?![A-Za-z])`, 'i');
+    const sur = CJK.test(full) ? '' : full.split(/\s+/).slice(-1)[0];
+    const pats = [full, ...(sur && sur.length >= 3 ? [sur] : [])];
+    const re = CJK.test(full) ? new RegExp(reEsc(full)) : new RegExp(`(^|[^A-Za-z])(${pats.map(reEsc).join('|')})(?![A-Za-z])`, 'i');
     const hit = text.split(/\n+|(?<=[.!?])\s+/).map((x) => x.replace(/^[\s\-*•#]+/, '').trim()).find((x) => re.test(x));
     return hit ? hit.slice(0, 200) : '';
 }
+// 이름만 같고 같은 사람인지 모르는 경우 (관계 화면 안내용)
+function sameNameOnly(a, b) {
+    const ca = charByKey(a), cb = charByKey(b);
+    if (!ca || !cb || fromCard(a, b)) return false;
+    const first = String(cb.name || '').trim().split(/\s+/)[0];
+    if (first.length < 2) return false;
+    const text = [ca.description, ca.personality, ca.scenario].join('\n');
+    return CJK.test(first) ? text.includes(first) : new RegExp(`(^|[^A-Za-z])${reEsc(first)}(?![A-Za-z])`, 'i').test(text);
+}
 const relType = (a, b) => { const t = db.rels?.[relKey(a, b)]; return typeof t === 'string' && REL_TYPES[t] ? t : ''; };
+const relVer = new Map();   // 두 사람 관계를 바꾼 횟수 (생성 도중 바뀌면 그 답글은 버림)
+const pairKey = (a, b) => [a, b].sort().join('|');
 function setRelType(a, b, t) {
     db.rels ||= {};
     for (const k of [relKey(a, b), relKey(b, a)]) { if (REL_TYPES[t]) db.rels[k] = t; else delete db.rels[k]; }
+    relVer.set(pairKey(a, b), (relVer.get(pairKey(a, b)) || 0) + 1);
+    // 아직 안 보인 두 사람 사이 답글(과 거기 달린 답글)은 옛 관계로 쓴 거라 지움
+    const now = Date.now();
+    const byId = new Map(db.posts.map((p) => [p.id, p]));
+    const kill = db.posts.filter((r) => r.parentId && r.at > now && [a, b].includes(r.by) && [a, b].includes(byId.get(r.parentId)?.by ?? byId.get(r.rootId)?.by)).map((r) => r.id);
+    if (kill.length) kill.forEach(removePost);
     saveDb();
 }
 function knows(a, b) {
@@ -372,7 +495,7 @@ async function makeAccount(key) {
     const ch = charByKey(key);
     if (!ch) throw new Error('캐릭터를 찾을 수 없어요');
     const j = await askJSON(ACCOUNT.replace('{{lang}}', langOf(key)), `[${ch.name}]\n${cardText(ch)}`, 400, 0.8, 'handle');
-    return { handle: cleanHandle(j.handle || ch.name) || `user${Math.floor(rand(1000, 9999))}`, bio: String(j.bio || '').slice(0, 160) };
+    return { handle: freeHandle(cleanHandle(j.handle || ch.name) || `user${Math.floor(rand(1000, 9999))}`, key), bio: String(j.bio || '').slice(0, 160) };
 }
 async function decideHabits(key) {
     const a = db.accounts[key];
@@ -402,18 +525,29 @@ async function rewriteBio(key) {
 async function suggestHandles(key) {
     const ch = charByKey(key);
     const j = await askJSON(HANDLES, `[${ch.name}]\n${cardText(ch)}`, 300, 1, 'handles');
-    return (Array.isArray(j.handles) ? j.handles : []).map(cleanHandle).filter((h) => h.length >= 3).slice(0, 6);
+    return (Array.isArray(j.handles) ? j.handles : []).map(cleanHandle).filter((h) => h.length >= 3 && !handleTaken(h, key)).slice(0, 6);
 }
 async function follow(key) {
     if (db.accounts[key]) return db.accounts[key];
     const acc = await makeAccount(key);
+    if (db.accounts[key]) return db.accounts[key];
+    acc.handle = freeHandle(acc.handle, key);
     db.accounts[key] = { ...acc, name: charByKey(key)?.name || '', auto: true, perDay: 2, followers: 150, replyKnown: 30, replyStranger: 5, home: '', tz: '', why: '', lang: '', followedAt: Date.now(), nextAt: Date.now() + rand(20, 120) * 60_000 };
     saveDb();
     // 활동·답글 성향도 같이 정하고 끝냄 (팔로우 버튼이 그동안 돌아감)
     try { await decideHabits(key); } catch (e) { console.warn('[Switter] 성향 정하기 실패', e); toast('활동·답글 성향은 못 정했어요. 계정 설정에서 다시 정하기를 눌러 주세요.'); }
     return db.accounts[key];
 }
-function unfollow(key) { delete db.accounts[key]; for (const k of Object.keys(db.rels || {})) if (k.split('>').includes(key)) delete db.rels[k]; saveDb(); }   // 쓴 글은 남김
+// 팔로우 끊기: 고른 관계와 이미 보인 글은 남기고, 아직 안 보인(예약된) 글·답글은 지움
+function unfollow(key) {
+    delete db.accounts[key];
+    const now = Date.now();
+    db.posts.filter((p) => p.by === key && p.at > now).map((p) => p.id).forEach(removePost);
+    saveDb();
+}
+// 생성이 끝났을 때: 그 사이 팔로우를 끊었거나 다시 팔로우했거나 글을 다 지웠으면 버림
+const stamp = (key) => ({ gen, f: key === 'me' ? 'me' : db.accounts[key]?.followedAt });
+const still = (key, s) => s.gen === gen && (key === 'me' || (db.accounts[key] && db.accounts[key].followedAt === s.f));
 
 // ───────────────────────── 활동 만들기 (글·답글·재게시·좋아요·소개 바꾸기) ─────────────────────────
 function localTime(a, opts) {
@@ -427,15 +561,21 @@ function timelineFor(key) {
 }
 const threadOf = (p) => p.threadId || p.id;   // 같은 일을 이어 쓴 글 묶음 (첫 글 id)
 const excerpt = (p) => String(p.text || db.posts.find((x) => x.id === p.repostOf)?.text || '').replace(/\s+/g, ' ').slice(0, 140);
-// 인용한 글귀로 대상 글 찾기 (없으면 그 사람의 최근 글)
-function findPost(byKey, quote, pool) {
-    const cand = pool.filter((p) => p.by === byKey);
-    if (!cand.length) return null;
-    const q = String(quote || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter((w) => w.length > 1);
-    if (!q.length) return cand[0];
-    const score = (p) => { const t = excerpt(p).toLowerCase(); return q.filter((w) => t.includes(w)).length; };
-    return cand.slice().sort((a, b) => score(b) - score(a))[0];
+// 대상 글: 모델에게 보여 준 타임라인 번호로만 (아이디가 적혀 있으면 맞는지도 봄). 못 찾으면 없음
+function targetOf(it, tl) {
+    const p = it.num >= 1 ? tl[it.num - 1] : null;
+    if (!p) return null;
+    if (it.target && keyByHandle(it.target) && keyByHandle(it.target) !== p.by) return null;
+    return db.posts.includes(p) ? p : null;   // 그 사이 지워졌으면 취소
 }
+// 이 사람이 이 글에 답글을 달아도 되나: 아는 사이 % / 모르는 사이 % (0이면 안 됨)
+function replyChance(k, toKey) {
+    const a = db.accounts[k];
+    if (!a) return 0;
+    return knows(k, toKey) ? a.replyKnown ?? 30 : a.replyStranger ?? 5;
+}
+const rolled = (pct) => pct > 0 && Math.random() * 100 < pct;
+const repliedTo = (k, postId) => db.posts.some((x) => x.by === k && x.parentId === postId);   // 예약된 답글 포함
 // 형식대로 쓴 글을 항목으로 나눠 읽기
 function parseActivity(raw) {
     const items = [];
@@ -445,10 +585,10 @@ function parseActivity(raw) {
             .filter((l) => !/^#{1,6}\s/.test(l))
             .filter((l) => !/^\*\*[^*]+\*\*\s*@\S+/.test(l) && !/^@\S+\s*·/.test(l));   // 머리줄 (**이름** @아이디 · 시간)
         if (!lines.length) continue;
-        const it = { type: 'post', target: '', body: [], quote: [], actions: [], link: '' };
+        const it = { type: 'post', target: '', num: 0, body: [], quote: [], actions: [], link: '' };
         for (const l of lines) {
             let m;
-            if ((m = l.match(/^\[(Reply|Repost|Like)\s*:\s*@?([^\]\s]+)\s*\]/i))) { it.type = m[1].toLowerCase(); it.target = m[2]; const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
+            if ((m = l.match(/^\[(Reply|Repost|Like)\s*:\s*(?:#(\d+))?\s*@?([^\]\s]*)\s*\]/i))) { it.type = m[1].toLowerCase(); it.num = m[2] ? Number(m[2]) : 0; it.target = m[3]; const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
             else if ((m = l.match(/^\[Action\s*:\s*([^\]]+)\]$/i))) it.actions.push(m[1].trim());
             else if ((m = l.match(/^\[Link\s*:\s*([^\]]+)\]$/i))) it.link = m[1].trim();
             else if ((m = l.match(/^\[Thread\s*:\s*#?(\d+)\s*\]/i))) { it.thread = Number(m[1]); const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
@@ -472,7 +612,8 @@ async function draft(key, force = false) {
     const mine = ownAll.slice(-8);
     const older = ownAll.slice(0, -8).filter((p) => now0 - p.at < 7 * 86400_000).slice(-20);
     const ago = (t) => { const h = (now0 - t) / 3600_000; return h < 1 ? `${Math.max(1, Math.round(h * 60))}m ago` : h < 48 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`; };
-    const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${who(k).name}, ${relLine(key, k)})` : ' (stranger)'}`;
+    const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${who(k).name}, ${relLine(key, k)})` : ` (${who(k).name}, stranger)`}`;
+    const st = stamp(key);
     const under = (id) => db.posts.filter((r) => r.rootId === id && r.parentId && r.at <= now0).sort((x, y) => x.at - y.at).slice(-6);
     const mineText = mine.map((p, i) => `#${i + 1} (${ago(p.at)}) ${p.text.replace(/\n/g, ' / ')}${under(p.id).map((r) => `\n   ↳ ${label(r.by)}: ${r.text.replace(/\n/g, ' / ')}`).join('')}`).join('\n');
     // 남의 글에 내가 단 답글에 붙은 반응
@@ -480,6 +621,7 @@ async function draft(key, force = false) {
     const answered = myReplies.map((r) => ({ r, got: db.posts.filter((x) => x.parentId === r.id && x.by !== key && x.at <= now0) })).filter((x) => x.got.length).slice(-4)
         .map(({ r, got }) => { const root = db.posts.find((p) => p.id === r.rootId); return `On ${root ? `${label(root.by)}'s post "${excerpt(root).slice(0, 80)}"` : 'a post'}, you replied: ${r.text}${got.map((g) => `\n   ↳ ${label(g.by)}: ${g.text}`).join('')}`; }).join('\n');
     const tl = timelineFor(key);
+    const canReply = new Set(tl.filter((p) => !repliedTo(key, p.id) && rolled(replyChance(key, p.by))).map((p) => p.id));
     const handle = (k) => who(k).handle;
     const scan = [story.slice(-2500), a.bio, mine.map((p) => p.text).join('\n'), tl.map(excerpt).join('\n')].join('\n');
     const lore = await loreFor(ch, scan);
@@ -499,38 +641,37 @@ async function draft(key, force = false) {
         `[${ch.name}'s recent posts (#number for a thread follow-up) and the replies under them — don't repeat]\n${mineText || '(none yet)'}`,
         older.length && `[Already posted about this week — pick something else]\n${older.map((p) => `- ${excerpt(p).slice(0, 70)}`).join('\n')}`,
         answered && `[Replies to ${ch.name}'s replies on others' posts]\n${answered}`,
-        tl.length && `[Timeline — recent posts by others]\n${tl.map((p) => `@${handle(p.by)} (${who(p.by).name}${knows(key, p.by) ? `, ${relLine(key, p.by)}` : ''}): ${excerpt(p)}`).join('\n')}`,
+        tl.length && `[Timeline — recent posts by others]\n${tl.map((p, i) => `#${i + 1} @${handle(p.by)} (${who(p.by).name}, ${knows(key, p.by) ? relLine(key, p.by) : `stranger${p.by === 'me' ? '' : ''} — only their public profile${p.by === 'me' && db.me.bio ? ` (bio: "${db.me.bio}")` : p.by !== 'me' && db.accounts[p.by]?.bio ? ` (bio: "${db.accounts[p.by].bio}")` : ''}`})${canReply.has(p.id) ? '' : ' [no reply]'}: ${excerpt(p)}`).join('\n')}`,
     ].filter(Boolean).join('\n\n');
     const raw = await llm(sys, user, 900, 0.95);
+    if (!still(key, st)) return null;   // 그 사이 팔로우를 끊었거나 글을 다 지움
     const items = parseActivity(raw).slice(0, 3);
     const made = [];
     const now = Date.now();
     let t = now;
-    const pool = db.posts.filter((p) => !p.parentId && p.at <= now);
     let bioDone = false;
     for (const it of items) {
         const body = it.body.join('\n').trim().slice(0, 1000);
-        const targetKey = it.target ? keyByHandle(it.target) : null;
         // 바이오 바꾸기 (글 올릴 때 한 번까지)
         for (const act of it.actions) {
             const m = act.match(/^Updated bio\s*\|\s*["“]?(.+?)["”]?$/i);
             if (m && !bioDone) { a.bio = m[1].slice(0, 160); bioDone = true; }
         }
         if (it.type === 'like') {
-            const p = targetKey && findPost(targetKey, it.quote.join(' '), pool);
+            const p = targetOf(it, tl);
             if (p) { if (p.by === 'me' && !p.likedBy?.includes(key)) notify(key, `${who(key).name}님이 내 글을 좋아해요`, p.text); p.likedBy = [...new Set([...(p.likedBy || []), key])]; }
             continue;
         }
         if (it.type === 'reply') {
-            const p = targetKey && findPost(targetKey, it.quote.join(' '), pool);
-            if (!p || !body) continue;
+            const p = targetOf(it, tl);
+            if (!p || !body || !canReply.has(p.id) || repliedTo(key, p.id)) continue;   // 확률에 안 걸린 글·이미 단 글에는 안 담
             const r = { id: uid(), by: key, text: body, ko: '', at: (t += 1000), parentId: p.id, rootId: p.id, likes: Math.round(rand(0, 8)) };
             db.posts.push(r); made.push(r);
             continue;
         }
         if (it.type === 'repost') {
-            const p = targetKey && findPost(targetKey, it.quote.join(' '), pool);
-            if (!p) continue;
+            const p = targetOf(it, tl);
+            if (!p || db.posts.some((x) => x.by === key && x.repostOf === (p.repostOf && !p.text ? p.repostOf : p.id))) continue;
             const r = { id: uid(), by: key, text: body, ko: '', repostOf: p.repostOf && !p.text ? p.repostOf : p.id, at: (t += 1000), likes: body ? Math.round((a.followers || 100) * rand(0.005, 0.04)) : 0 };
             db.posts.push(r); made.push(r);
             continue;
@@ -542,6 +683,7 @@ async function draft(key, force = false) {
     }
     if (!made.length && !items.some((it) => it.type === 'like') && !bioDone) return null;
     await translate(made.filter((p) => p.text));
+    if (!still(key, st)) { made.forEach((p) => removePost(p.id)); return null; }
     saveDb();
     render();
     checkNotes();
@@ -551,70 +693,113 @@ async function draft(key, force = false) {
 
 // ───────────────────────── 답글 ─────────────────────────
 const REPLIES = `Write the replies that appear under this post on a short-post app (like Twitter), in the posters' own world.
-- Each person listed (other than the poster) replies once, in their own voice, the way THEY see the poster — and the poster answers {{backs}} of those replies.
+- Each person listed (other than the poster) replies once, in their own voice, the way THEY see the poster — and the poster answers {{backs}}.
 - Reply to what the post actually says, as public replies, true to how each person and the poster see each other.
-- Someone marked "stranger" has never met the poster and knows nothing about them: they just saw the post on their feed and react like a random person online would. The poster doesn't know who they are either.
+- Someone marked "stranger" has never met the poster and only knows what's public (name, @username, bio, this post and thread). They react the way that person would to a random account — teasing, arguing, flirting, nosy or friendly, in their own voice — but never as if they've met or know private things. If their own notes mention someone with the same first name as the poster, that's a different person.
+- Everyone talks the way their relationship really is: family like family, coworkers like coworkers — never like strangers when they know each other. When the poster answers a reply, they answer that specific person as who that person is to them.
 - Each reply: 1–2 short sentences, under 200 characters, in that person's language (shown with each person), casual like real replies. No hashtags.
 - Never write for anyone not listed.
 Answer with JSON only: {"replies":[{"by":"username","to":"post" or the number of the reply being answered (1-based),"text":""}]}`;
-const REPLY_WEIGHTS = [30, 25, 20, 12, 8, 5];   // 답글 0~5개가 나올 무게
+const MAX_REPLIES = 5;
+// 누가 답글을 다나: 캐릭터마다 자기 % (아는 사이 / 모르는 사이)로 따로 굴림. @로 부른 사람은 늘. 많으면 5명까지
+// 글쓴이가 받아칠지도 글쓴이의 %로 한 사람씩 굴림 (2개까지)
 function pickRepliers(post) {
     const text = post.text || '';
-    const pool = Object.keys(db.accounts).filter((k) => k !== post.by && charByKey(k));
-    const tagged = pool.filter((k) => new RegExp(`@${db.accounts[k].handle.replace(/[.]/g, '\\.')}\\b`, 'i').test(text));
-    let r = Math.random() * 100, n = 0;
-    while (n < 5 && (r -= REPLY_WEIGHTS[n]) >= 0) n++;
-    if (post.by === 'me') n = Math.max(n, 1);
-    const people = [...tagged];
-    const rest = pool.filter((k) => !tagged.includes(k)).map((k) => {
-        const a = db.accounts[k];
-        const known = knows(k, post.by);
-        return { k, w: known ? a.replyKnown ?? 30 : a.replyStranger ?? 5, known };
-    }).filter((x) => x.w > 0);
-    n = Math.max(n, tagged.length);
-    let slots = n - people.length;
-    while (slots > 0 && rest.length) {
-        if (people.length && Math.random() < 0.25) break;   // 남는 자리는 글쓴이가 받아치는 데 쓸 수도
-        let x = Math.random() * rest.reduce((s, p) => s + p.w, 0), i = 0;
-        while ((x -= rest[i].w) > 0 && i < rest.length - 1) i++;
-        people.push(rest.splice(i, 1)[0].k);
-        slots--;
-    }
-    if (post.by === 'me' && !people.length && rest.length) people.push(rest[Math.floor(Math.random() * rest.length)].k);   // 0%인 캐릭터는 빼고
-    return { keys: people.slice(0, 5), backs: post.by === 'me' || !people.length ? 0 : Math.min(slots, 2) };
+    const pool = Object.keys(db.accounts).filter((k) => k !== post.by && charByKey(k) && !repliedTo(k, post.id));
+    const tagged = pool.filter((k) => new RegExp(`@${reEsc(db.accounts[k].handle)}(?![\\w.])`, 'i').test(text));
+    const passed = pool.filter((k) => !tagged.includes(k) && rolled(replyChance(k, post.by))).sort(() => Math.random() - 0.5);
+    const keys = [...tagged, ...passed].slice(0, Math.max(MAX_REPLIES, tagged.length));
+    const backTo = post.by === 'me' ? [] : keys.filter((k) => rolled(replyChance(post.by, k))).slice(0, 2);
+    return { keys, backTo };
 }
+const planning = new Set();   // 같은 글에 답글 만들기가 겹치지 않게
+const pubInfo = (k) => `@${who(k).handle} (${who(k).name})${k === 'me' ? (db.me.bio ? ` — bio: "${db.me.bio}"` : '') : db.accounts[k]?.bio ? ` — bio: "${db.accounts[k].bio}"` : ''}`;
 async function planReplies(post) {
+    if (planning.has(post.id)) return;
+    planning.add(post.id);
+    try { await makeReplies(post); } finally { planning.delete(post.id); }
+}
+async function makeReplies(post) {
     await full(post.by, ...Object.keys(db.accounts));
-    const { keys, backs } = pickRepliers(post);
+    const { keys, backTo } = pickRepliers(post);
     if (!keys.length) return;
+    const st = Object.fromEntries([post.by, ...keys].map((k) => [k, stamp(k)]));
+    const ver = Object.fromEntries(keys.map((k) => [k, relVer.get(pairKey(k, post.by)) || 0]));
     const poster = who(post.by);
     const posterCh = charByKey(post.by);
-    const block = (k) => {
-        const ch = charByKey(k);
-        const stranger = !knows(k, post.by);
-        const how = stranger ? ' — stranger' : ` — ${ch.name} and ${poster.name}: ${relLine(k, post.by)}`;   // 내 글도 관계를 골랐으면 아는 사이
-        return `### @${db.accounts[k].handle} (${ch.name}) — writes in ${langOf(k)}${how}\n${cardText(ch, 1200)}`;
-    };
-    const posterInfo = post.by === 'me' ? `@${poster.handle} (${poster.name}) — the poster${db.me.bio ? ` (bio: "${db.me.bio}")` : ''}` : `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\n${cardText(posterCh, 1200)}`;
-    const sys = REPLIES.replace('{{backs}}', backs ? String(backs) : 'none');
+    const mePost = post.by === 'me';
     const shown = post.text || excerpt(post);
-    const earlier = post.threadId ? db.posts.filter((p) => p.id !== post.id && !p.parentId && threadOf(p) === post.threadId && p.at < post.at).sort((x, y) => x.at - y.at).map((p) => `- ${p.text}`).join('\n') : '';
-    const user = `[The people]\n${posterInfo}\n\n${keys.map(block).join('\n\n')}${earlier ? `\n\n[Earlier posts in this thread by @${poster.handle}]\n${earlier}` : ''}\n\n[The post by @${poster.handle}]\n${shown}`;
-    const j = await askJSON(sys, user, 1000, 0.85, 'replies');
-    let t = Date.now();
+    const earlier = post.threadId ? db.posts.filter((p) => p.id !== post.id && !p.parentId && threadOf(p) === post.threadId && p.at < post.at && visible(p)).sort((x, y) => x.at - y.at).map((p) => `- ${p.text}`).join('\n') : '';
+    const postPart = `${earlier ? `[Earlier posts in this thread by @${poster.handle}]\n${earlier}\n\n` : ''}[The post by @${poster.handle}]\n${shown}`;
+    // 로어북: 아는 사람은 글+이름으로, 모르는 사람은 글로만 (상대 이름으로 동명이인 항목이 걸리지 않게)
+    const lore = async (k, scan) => (settings().lore && k !== 'me' ? await loreFor(charByKey(k), scan, 800).catch(() => '') : '');
+    const known = keys.filter((k) => knows(k, post.by)), strangers = keys.filter((k) => !known.includes(k));
+    const self = async (k, how, scan) => { const ch = charByKey(k), l = await lore(k, scan); return `### @${db.accounts[k].handle} (${ch.name}) — writes in ${langOf(k)}${how}\n${cardText(ch, 1200)}${l ? `\nBackground: ${l}` : ''}`; };
+    const posterSelf = async (people) => {
+        if (mePost) return `${pubInfo('me')} — the poster`;
+        const sees = people.map((k) => `- @${db.accounts[k].handle} (${who(k).name}): ${knows(post.by, k) ? relLine(post.by, k) : 'a stranger — never met, only their public profile: ' + pubInfo(k)}`).join('\n');
+        const l = await lore(post.by, `${post.text || ''}\n${people.filter((k) => knows(post.by, k)).map((k) => who(k).name).join(' ')}`);
+        return `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\nHow ${poster.name} sees the people replying:\n${sees}\n${cardText(posterCh, 1200)}${l ? `\nBackground: ${l}` : ''}`;
+    };
+    const backLine = (list) => (list.length ? `the replies from ${list.map((k) => '@' + db.accounts[k].handle).join(' and ')} (one answer each)` : 'none of them (the poster writes nothing)');
     const out = [];
-    for (const r of (Array.isArray(j.replies) ? j.replies : [])) {
-        const by = keyByHandle(r.by);
-        const text = String(r.text || '').trim();
-        if (!by || !text || (by !== post.by && !keys.includes(by))) continue;
-        t += rand(2, 40) * 60_000;   // 시간 차를 두고 달림
-        const to = Number(r.to) >= 1 && Number(r.to) <= out.length ? out[Number(r.to) - 1] : null;
-        const parent = by === post.by ? (to || out[out.length - 1])?.id || post.id : post.id;
-        const reply = { id: uid(), by, text: text.slice(0, 500), ko: '', at: t, parentId: parent, rootId: post.id, likes: Math.round(rand(0, 12)) };
-        out.push(reply);
-        db.posts.push(reply);
+    const take = (j, allowed) => {
+        const mine = [], byIdx = [];
+        for (const r of (Array.isArray(j.replies) ? j.replies : [])) {
+            const by = keyByHandle(r.by);
+            const text = String(r.text || '').trim().replace(/^["“]|["”]$/g, '');
+            let m = null;
+            if (by && text && allowed.includes(by)) {
+                if (by === post.by) {
+                    const to = Number(r.to) >= 1 ? byIdx[Number(r.to) - 1] : null;   // "to" = 몇 번째 답글에 (1부터)
+                    const target = to && to.by !== post.by && backTo.includes(to.by) ? to : mine.find((x) => x.by !== post.by && backTo.includes(x.by) && !mine.some((y) => y.parentId === x.id));
+                    if (target && !mine.some((y) => y.by === post.by && y.parentId === target.id)) m = { by, text, parentId: target.id, after: target };
+                } else if (!mine.some((y) => y.by === by) && !out.some((y) => y.by === by)) m = { by, text, parentId: post.id };   // 한 사람 한 번
+            }
+            if (m) { m.id = uid(); mine.push(m); }
+            byIdx.push(m);
+        }
+        out.push(...mine);
+        return mine;
+    };
+    // ① 아는 사람들 (+ 내 글이면 다 같이): 글쓴이 카드까지 보고, 글쓴이가 그중 받아침
+    const groupA = mePost ? keys : known;
+    if (groupA.length) {
+        const backsA = backTo.filter((k) => groupA.includes(k));
+        const user = `[The people]\n${await posterSelf(groupA)}\n\n${(await Promise.all(groupA.map((k) => self(k, knows(k, post.by) ? ` — ${who(k).name} and ${poster.name}: ${relLine(k, post.by)}` : ' — stranger', knows(k, post.by) ? `${post.text || ''}\n${poster.name}` : post.text || '')))).join('\n\n')}\n\n${postPart}`;
+        const j = await askJSON(REPLIES.replace('{{backs}}', backLine(backsA)), user, 1000, 0.85, 'replies');
+        take(j, [...groupA, ...(backsA.length ? [post.by] : [])]);
     }
-    await translate(out);
+    // ② 모르는 사람들: 글쓴이는 공개 정보만 (카드·로어북은 안 보임)
+    if (!mePost && strangers.length) {
+        const user = `[The people]\n### ${pubInfo(post.by)} — the poster (public profile only)\n\n${(await Promise.all(strangers.map((k) => self(k, ' — stranger', post.text || '')))).join('\n\n')}\n\n${postPart}`;
+        const j = await askJSON(REPLIES.replace('{{backs}}', 'none (the poster writes nothing here)'), user, 800, 0.85, 'replies');
+        const got = take(j, strangers);
+        // ③ 글쓴이가 모르는 사람 답글에 받아침: 그 사람은 공개 정보만
+        const backsB = got.filter((x) => backTo.includes(x.by));
+        if (backsB.length) {
+            const u2 = `[The people]\n${await posterSelf(backsB.map((x) => x.by))}\n\n${postPart}\n\n[Replies from strangers — you only know their public profiles]\n${backsB.map((x, i) => `${i + 1}. ${pubInfo(x.by)}: ${x.text}`).join('\n')}`;
+            const j2 = await askJSON(`Write the poster's replies back to these strangers on a short-post app (like Twitter), in the poster's own voice and language. One reply to each, 1–2 short sentences, under 200 characters. They are random accounts the poster has never met: react however the poster would (tease, ignore the vibe, flirt, argue, thank), but no familiarity. No hashtags.\nAnswer with JSON only: {"replies":[{"by":"${poster.handle}","to":1,"text":""}]}`, u2, 600, 0.85, 'replies').catch(() => ({}));
+            for (const r of (Array.isArray(j2.replies) ? j2.replies : [])) {
+                const tgt = backsB[Number(r.to) - 1];
+                const text = String(r.text || '').trim();
+                if (!tgt || !text || out.some((y) => y.by === post.by && y.parentId === tgt.id)) continue;
+                out.push({ id: uid(), by: post.by, text, parentId: tgt.id, after: tgt });
+            }
+        }
+    }
+    // 그 사이 글이 지워졌거나, 팔로우를 끊었거나, 관계를 바꿨거나, 글을 다 지웠으면 그 답글은 버림
+    if (!db.posts.some((p) => p.id === post.id)) return;
+    const ok = (x) => still(x.by, st[x.by] || stamp(x.by)) && (x.by === post.by || (ver[x.by] === (relVer.get(pairKey(x.by, post.by)) || 0) && !repliedTo(x.by, post.id)));
+    let t = Math.max(Date.now(), post.at);
+    const final = [];
+    for (const x of out.filter((y) => y.by !== post.by)) { if (!ok(x)) continue; t += rand(2, 40) * 60_000; x.at = t; final.push(x); }   // 시간 차를 두고 달림
+    for (const x of out.filter((y) => y.by === post.by)) { if (!ok(x) || !final.includes(x.after)) continue; x.at = x.after.at + rand(2, 15) * 60_000; final.push(x); }
+    if (!final.length) return;
+    const rows = final.map((x) => ({ id: x.id, by: x.by, text: x.text.slice(0, 500), ko: '', at: Math.round(x.at), parentId: x.parentId, rootId: post.id, likes: Math.round(rand(0, 12)) }));
+    await translate(rows);
+    if (!db.posts.some((p) => p.id === post.id) || rows.some((r) => !still(r.by, st[r.by] || stamp(r.by)))) return;
+    db.posts.push(...rows);
     saveDb();
     render();
 }
@@ -639,18 +824,22 @@ async function userReply(targetId, text) {
     const ch = charByKey(target.by), a = db.accounts[target.by];
     // 대댓은 확률: 아는 사이면 '아는 사람 답글'+30, 모르는 사이면 '모르는 사람 답글'+20 (%)
     const known = knows(target.by, 'me');
-    const chance = known ? Math.min(95, (a.replyKnown ?? 30) + 30) : Math.min(80, (a.replyStranger ?? 5) + 20);
-    if (Math.random() * 100 >= chance) return;
+    // 대댓 확률: 내게 직접 온 답글이라 자기 %보다 조금 더 (아는 사이 +30, 모르는 사이 +20). 0%로 정했으면 안 함
+    const pct = known ? a.replyKnown ?? 30 : a.replyStranger ?? 5;
+    const chance = pct <= 0 ? 0 : known ? Math.min(95, pct + 30) : Math.min(80, pct + 20);
+    if (!rolled(chance)) return;
+    const st = stamp(target.by);
     const chain = [];
     for (let x = target; x; x = x.parentId ? db.posts.find((y) => y.id === x.parentId) : null) chain.unshift(x);
     const sys = ANSWER.replace(/\{\{name\}\}/g, ch.name).replace(/\{\{handle\}\}/g, a.handle)
-        .replace('{{who}}', known ? `@${meHandle()} is ${meName()} — to ${ch.name}: ${relLine(target.by, 'me')}. Answer the way ${ch.name} would answer them.` : `@${meHandle()} is someone on the app you don't know personally${db.me.bio ? ` (their bio: "${db.me.bio}")` : ''} — answer the way ${ch.name} would answer a random account: in character, not overly familiar.`)
+        .replace('{{who}}', known ? `@${meHandle()} is ${meName()} — to ${ch.name}: ${relLine(target.by, 'me')}. Answer the way ${ch.name} would answer them.` : `@${meHandle()} is someone on the app you don't know personally${db.me.bio ? ` (their bio: "${db.me.bio}")` : ''} — a random account; you only know what's public. Answer the way ${ch.name} would answer a random account (tease, argue, flirt, brush off — whatever fits), but never as if you've met.`)
         .replace('{{lang}}', langOf(target.by));
     const user = `[About you]\n${cardText(ch, 2000)}\n\n[Thread]\n${chain.map((x) => `@${who(x.by).handle}: ${x.text || excerpt(x)}`).join('\n')}\n@${meHandle()}: ${text}`;
     const reply = String(await llm(sys, user, 300, 0.85)).replace(/^["“]|["”]$/g, '').replace(/^@\S+:\s*/, '').trim();
     if (!reply || /^[-–—.]+$/.test(reply) || reply.length > 400) return;
     const r = { id: uid(), by: target.by, text: reply, ko: '', at: Date.now() + rand(1, 6) * 60_000, parentId: mine.id, rootId, likes: Math.round(rand(0, 5)) };
     await translate([r]);
+    if (!still(target.by, st) || !db.posts.some((p) => p.id === mine.id) || repliedTo(target.by, mine.id)) return;   // 그 사이 지웠거나 끊음
     db.posts.push(r);
     saveDb();
     render();
@@ -715,9 +904,14 @@ async function tick() {
     if (!due) return;
     const [key, a] = due;
     ticking = true;
-    a.nextAt = Date.now() + (24 / Math.max(0.2, a.perDay || 2)) * 3600_000 * rand(0.5, 1.5);
-    saveDb();
-    try { await draft(key); } catch (e) { console.warn('[Switter] 글 실패', e); } finally { ticking = false; }
+    a.nextAt = Date.now() + 15 * 60_000;   // 도는 동안 다시 안 잡히게
+    try {
+        await draft(key);   // 글 대신 좋아요·재게시만 해도 성공
+        if (db.accounts[key]) { db.accounts[key].fails = 0; db.accounts[key].nextAt = Date.now() + (24 / Math.max(0.2, a.perDay || 2)) * 3600_000 * rand(0.5, 1.5); }
+    } catch (e) {
+        console.warn('[Switter] 글 실패', e);
+        if (db.accounts[key]) { const f = (db.accounts[key].fails || 0) + 1; db.accounts[key].fails = f; db.accounts[key].nextAt = Date.now() + Math.min(120, 15 * 2 ** (f - 1)) * 60_000; }
+    } finally { ticking = false; saveDb(); }
 }
 
 // ───────────────────────── 화면 ─────────────────────────
@@ -982,9 +1176,12 @@ function findPage() {
     const chars = ctx().characters.filter((c) => c?.avatar && (!q || c.name.toLowerCase().includes(q) || db.accounts[c.avatar]?.handle.includes(q)))
         .sort((x, y) => (db.accounts[y.avatar] ? 1 : 0) - (db.accounts[x.avatar] ? 1 : 0) || x.name.localeCompare(y.name));
     const gone = Object.keys(db.accounts).filter((k) => !charByKey(k));
+    const hs = Object.keys(db.accounts).map((k) => String(db.accounts[k].handle || '').toLowerCase());
+    const dup = [...new Set(hs.filter((h, i) => h && (hs.indexOf(h) !== i || h === meHandle().toLowerCase())))];
     return `${navbar('찾기')}
         <div class="sw-searchbar">${ic('search')}<input id="sw-q" placeholder="캐릭터 검색" value="${esc(view.q || '')}"></div>
         <div class="sw-scroll">
+            ${dup.length ? `<div class="sw-note">같은 아이디를 쓰는 계정이 있어요: ${dup.map((h) => '@' + esc(h)).join(', ')} · 계정 설정에서 하나를 바꿔 주세요.</div>` : ''}
             ${gone.map((k) => `<div class="sw-acc">${av(k, 40)}<div class="sw-acc-main" data-profile="${esc(k)}"><b>${esc(who(k).name)}</b><span class="sw-h">@${esc(who(k).handle)} · 카드 삭제됨</span></div><button class="sw-pill sm" data-follow="${esc(k)}">팔로우 끊기</button></div>`).join('')}
             ${chars.map((c) => {
                 const a = db.accounts[c.avatar];
@@ -1011,12 +1208,13 @@ function settingsPage() {
     const tog = (k) => `<input type="checkbox" class="sw-switch" data-set="${k}" ${s[k] ? 'checked' : ''}>`;
     return `${navbar('설정')}
         <div class="sw-scroll sw-grouped">
-            ${group('연결', cell('plug', '#5856d6', '연결 프로필', `<select data-set="profile">${opt('', '지금 연결 그대로', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`), '프로필의 API·모델만 쓰고, 프로필의 프리셋 프롬프트는 넣지 않아요.')}
+            ${group('연결', cell('plug', '#5856d6', '연결 프로필', `<select data-set="profile">${opt('', '지금 연결 그대로', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`)
+                + `<div class="sw-cell link" data-go="inject">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">시스템 프롬프트 추가</span><small>${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length ? `${(s.inject || []).filter((x) => x.on !== false && String(x.text || '').trim()).length}개 켜짐` : '없음'}</small></span>${ic('chev', 'chev')}</div>`, '프로필의 API·모델만 쓰고, 프로필의 프리셋 프롬프트는 넣지 않아요. 넣고 싶은 지시는 시스템 프롬프트 추가에 적어 주세요.')}
             ${group('참고', cell('bubbles', '#34c759', '본편 최근 대화', `<input type="number" min="0" max="100" data-set="memoryMsgs" value="${s.memoryMsgs}">`, '개수 · 0이면 안 봐요')
                 + cell('book', '#a2845e', '캐릭터 로어북', tog('lore'), '카드에 연결된 로어북 · 늘 켜진 항목과 키워드 걸린 항목'), '페르소나는 캐릭터에 연결된 것을 쓰고, 없으면 계정 설정에서 고른 것을 써요.')}
             ${group('올리기', cell('plane', '#007aff', '알아서 올리기', tog('auto'), '실리가 켜져 있을 때')
-                + cell('clock', '#ff9500', '활동 시간', `<span class="sw-range"><input type="number" min="0" max="23" data-set="activeStart" value="${s.activeStart}">~<input type="number" min="1" max="24" data-set="activeEnd" value="${s.activeEnd}">시</span>`)
-                + `<div class="sw-cell link" data-go="prompt" data-key="post">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">글 프롬프트</span><small>${s.postPrompt ? '고친 프롬프트' : '기본'}</small></span>${ic('chev', 'chev')}</div>`)}
+                + cell('clock', '#ff9500', '활동 시간', `<span class="sw-range" title="내 기기 시각 기준"><input type="number" min="0" max="23" data-set="activeStart" value="${s.activeStart}">~<input type="number" min="1" max="24" data-set="activeEnd" value="${s.activeEnd}">시</span>`)
+                + `<div class="sw-cell link" data-go="prompt" data-key="post">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">글 프롬프트</span><small>${s.postPrompt ? '고친 프롬프트' : '기본'}</small></span>${ic('chev', 'chev')}</div>`, '활동 시간은 내 기기 시각이에요 (23~2시처럼 자정을 넘겨도 돼요). 글 속 시각은 캐릭터가 사는 곳 시각이에요.')}
             ${group('언어', cell('globe', '#30b0c7', '기본 글 언어', `<input data-set="lang" value="${esc(s.lang)}" placeholder="English">`, '캐릭터마다 계정 설정에서 따로')
                 + cell('trans', '#5ac8fa', '한국어 번역 받기', tog('translate'))
                 + cell('eye', '#64d2ff', '번역 보이기', tog('showKo'))
@@ -1031,12 +1229,12 @@ function relsPage(k) {
     const rows = others.map((o) => {
         const t = relType(k, o);
         const card = fromCard(k, o) || fromCard(o, k);
-        return `<div class="sw-cell">${av(o, 30, false)}<span class="sw-cl"><span class="sw-lt">${esc(who(o).name)}</span><small>@${esc(who(o).handle)}${!t && card ? ' · 카드에 나와서 아는 사이로 봐요' : ''}</small></span>
+        return `<div class="sw-cell">${av(o, 30, false)}<span class="sw-cl"><span class="sw-lt">${esc(who(o).name)}</span><small>@${esc(who(o).handle)}${!t && card ? ' · 카드에 나와서 아는 사이로 봐요' : !t && o !== 'me' && k !== 'me' && (sameNameOnly(k, o) || sameNameOnly(o, k)) ? ' · 카드에 같은 이름이 있지만 같은 사람인지 몰라서 모르는 사이로 봐요' : ''}</small></span>
             <select data-rel="${esc(k)}|${esc(o)}">${opt('', '-', t)}${Object.entries(REL_TYPES).map(([v, [ko]]) => opt(v, ko, t)).join('')}</select></div>`;
     }).join('');
     return `${navbar(`${me}의 관계`)}
         <div class="sw-scroll sw-grouped">
-            ${others.length ? group(k === 'me' ? '팔로우한 캐릭터' : '계정', rows, `고르면 두 사람 모두 같은 관계가 돼요. '-'는 카드에 상대 이름이 나오면 아는 사이, 아니면 모르는 사이로 봐요. 내 계정은 고른 관계만 써요.`) : '<div class="sw-empty small">팔로우한 다른 캐릭터가 없어요.</div>'}
+            ${others.length ? group(k === 'me' ? '팔로우한 캐릭터' : '계정', rows, `고르면 두 사람 모두 같은 관계가 돼요. '-'는 카드에 상대 풀네임(성까지)이 나오면 아는 사이, 아니면 모르는 사이로 봐요. 내 계정은 고른 관계만 써요.`) : '<div class="sw-empty small">팔로우한 다른 캐릭터가 없어요.</div>'}
         </div>`;
 }
 const PROMPTS = {
@@ -1054,6 +1252,25 @@ function promptPage() {
         </div>`;
 }
 
+const POS = { before: '시스템 맨 앞', after: '시스템 맨 뒤', depth: '내용 안 (깊이)' };
+function injectPage() {
+    const list = settings().inject || [];
+    const rows = list.map((x, i) => `<div class="sw-card pad sw-inj">
+            <textarea class="sw-prompt small" data-inj="${i}" data-f="text" spellcheck="false" placeholder="넣을 지시">${esc(x.text || '')}</textarea>
+            <div class="sw-injrow">
+                <select data-inj="${i}" data-f="pos">${Object.entries(POS).map(([v, t]) => opt(v, t, x.pos || 'after')).join('')}</select>
+                <label>깊이 <input type="number" min="0" max="20" data-inj="${i}" data-f="depth" value="${Number(x.depth) || 0}" ${(x.pos || 'after') === 'depth' ? '' : 'disabled'}></label>
+                <label>순서 <input type="number" min="-999" max="999" data-inj="${i}" data-f="order" value="${Number(x.order) || 0}"></label>
+                <input type="checkbox" class="sw-switch" data-inj="${i}" data-f="on" ${x.on !== false ? 'checked' : ''}>
+                <span class="sw-textbtn danger" data-act="inj-del" data-i="${i}">지우기</span>
+            </div>
+        </div>`).join('');
+    return `${navbar('시스템 프롬프트 추가', `<span class="sw-textbtn" data-act="inj-add">추가</span>`)}
+        <div class="sw-scroll sw-grouped">
+            ${rows || '<div class="sw-empty small">아직 없어요. 오른쪽 위 추가를 눌러 주세요.</div>'}
+            <div class="sw-gf">Switter가 모델을 부를 때마다 넣어요 (번역은 빼고). 시스템 맨 앞·맨 뒤는 Switter 시스템 프롬프트 앞뒤에, 내용 안은 캐릭터 정보·타임라인 같은 내용 묶음 사이에 넣어요. 깊이 0은 맨 끝, 1은 마지막 묶음 바로 앞이에요. 같은 자리에서는 순서 숫자가 작은 것부터 들어가요.</div>
+        </div>`;
+}
 function personaGroup(k, a) {
     const pu = ctx().powerUserSettings || {};
     const conn = connectedPersona(k);
@@ -1066,9 +1283,10 @@ function editSheet(k) {
     if (k === 'me') {
         return `<div class="sw-sheet-bar"><span class="sw-textbtn" data-act="sheet-close">취소</span><b>프로필 수정</b><span class="sw-textbtn bold" data-act="save-me">저장</span></div>
             <div class="sw-grouped">
+            <div class="sw-meav">${av('me', 72, false)}<input type="file" id="sw-me-av" accept="image/*" hidden><span class="sw-textbtn" data-act="me-avatar">사진 바꾸기</span>${db.me.avatar ? '<span class="sw-textbtn danger" data-act="me-avatar-reset">페르소나 사진으로</span>' : ''}</div>
             ${group('', cell('text', '#8e8e93', '이름', `<input id="sw-me-name" value="${esc(db.me.name)}" placeholder="${esc(ctx().name1 || '')}">`)
                 + cell('at', '#007aff', '아이디', `<input id="sw-me-handle" value="${esc(db.me.handle)}" placeholder="${esc(meHandle())}">`)
-                + cell('text', '#8e8e93', '소개', `<input id="sw-me-bio" value="${esc(db.me.bio)}">`), '이름을 비우면 지금 페르소나 이름을 써요. 관계를 고르지 않은 캐릭터는 내 계정을 모르는 사람으로 대해요.')}
+                + cell('text', '#8e8e93', '소개', `<input id="sw-me-bio" value="${esc(db.me.bio)}">`), '이름을 비우면 지금 페르소나 이름, 사진을 안 고르면 지금 페르소나 사진을 써요. 관계를 고르지 않은 캐릭터는 내 계정을 모르는 사람으로 대해요.')}
             </div>`;
     }
     const a = db.accounts[k];
@@ -1130,7 +1348,7 @@ function bottomBar() {
         <span class="sw-tab${t === 'home' ? ' on' : ''}" data-act="home">${ic('home', t === 'home' ? 'filled' : '')}</span>
         <span class="sw-tab${t === 'find' ? ' on' : ''}" data-go="find">${ic('search')}</span>
         <span class="sw-tab${t === 'profile' && top_().key === 'me' ? ' on' : ''}" data-profile="me">${ic('me')}</span>
-        <span class="sw-tab${t === 'settings' || t === 'prompt' ? ' on' : ''}" data-go="settings">${ic('gear')}</span>
+        <span class="sw-tab${['settings', 'prompt', 'inject'].includes(t) ? ' on' : ''}" data-go="settings">${ic('gear')}</span>
     </div>`;
 }
 
@@ -1141,7 +1359,7 @@ function render(resetScroll = false) {
     const keep = {};
     for (const id of ['sw-new', 'sw-reply', 'sw-q', 'sw-prompt']) { const el = panel.querySelector('#' + id); if (el) keep[id] = [el.value, document.activeElement === el]; }
     const pg = top_();
-    const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : homePage();
+    const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : pg.t === 'inject' ? injectPage() : homePage();
     panel.innerHTML = `<div class="sw-page">${body}</div>${bottomBar()}${sheetHtml()}`;
     for (const [id, [v, f]] of Object.entries(keep)) { const el = panel.querySelector('#' + id); if (el) { el.value = v; if (f) { el.focus(); el.setSelectionRange(v.length, v.length); } } }
     const sc = panel.querySelector('.sw-page .sw-scroll');
@@ -1178,7 +1396,12 @@ async function onClick(e) {
         render(); panel.querySelector('#sw-reply')?.focus(); return;
     }
     if (d.edit) { view.sheet = { t: 'edit', key: d.edit }; view.ideas = []; view.replyOpen = false; return render(); }
-    if (d.handle) { const a = db.accounts[view.sheet?.key]; if (a) { a.handle = d.handle; saveDb(); } return render(); }
+    if (d.handle) {
+        const k = view.sheet?.key, a = db.accounts[k];
+        if (a && handleTaken(d.handle, k)) { toast(`@${d.handle}는 이미 다른 계정이 쓰고 있어요`); return; }
+        if (a) { a.handle = d.handle; saveDb(); }
+        return render();
+    }
     if (d.handles) {
         view.busy = 'handles:' + d.handles; render();
         try { view.ideas = await suggestHandles(d.handles); } catch (err) { toast(`추천을 못 받았어요: ${err.message}`); }
@@ -1239,9 +1462,12 @@ async function onClick(e) {
             view.replyTo = null;
             return userReply(target, v).catch((err) => toast(`답을 못 받았어요: ${err.message}`));
         }
-        case 'save-me':
-            db.me = { name: panel.querySelector('#sw-me-name').value.trim(), handle: cleanHandle(panel.querySelector('#sw-me-handle').value), bio: panel.querySelector('#sw-me-bio').value.trim() };
+        case 'save-me': {
+            const h = cleanHandle(panel.querySelector('#sw-me-handle').value);
+            if (h && handleTaken(h, 'me')) { toast(`@${h}는 이미 캐릭터 계정이 쓰고 있어요`); return; }
+            db.me = { ...db.me, name: panel.querySelector('#sw-me-name').value.trim(), handle: h, bio: panel.querySelector('#sw-me-bio').value.trim() };
             saveDb(); view.sheet = null; return render();
+        }
         case 'prompt-save': {
             const v = panel.querySelector('#sw-prompt').value.trim(), P = promptOf();
             setSetting(P.key, v === P.def().trim() ? '' : v);
@@ -1251,9 +1477,16 @@ async function onClick(e) {
         { const P = promptOf();
             if (!confirm(`${P.title}를 기본값으로 되돌릴까요?`)) return;
             setSetting(P.key, ''); const el = panel.querySelector('#sw-prompt'); if (el) el.value = P.def(); return; }
+        case 'inj-add': setSetting('inject', [...(settings().inject || []), { id: uid(), text: '', pos: 'after', depth: 0, order: 0, on: true }]); return render();
+        case 'inj-del': {
+            if (!confirm('이 프롬프트를 지울까요?')) return;
+            const list = [...(settings().inject || [])]; list.splice(Number(d.i), 1); setSetting('inject', list); return render();
+        }
+        case 'me-avatar': panel.querySelector('#sw-me-av')?.click(); return;
+        case 'me-avatar-reset': db.me.avatar = ''; saveDb(); return render();
         case 'wipe':
             if (!confirm('Switter 글과 답글을 모두 지울까요? 되돌릴 수 없어요. (계정은 남아요)')) return;
-            db.posts = []; saveDb(); return render();
+            gen++; db.posts = []; saveDb(); return render();
     }
     if (d.open && !e.target.closest('a,button,input,textarea')) {
         if (top_().t === 'thread' && threadPosts(top_().id).some((p) => p.id === d.open)) return;
@@ -1264,6 +1497,19 @@ async function onClick(e) {
 function onChange(e) {
     const el = e.target;
     if (!panel || !panel.contains(el)) return;
+    if (el.id === 'sw-me-av') {
+        const f = el.files?.[0];
+        if (f) shrinkImage(f).then((url) => { db.me.avatar = url; saveDb(); render(); }).catch((err) => toast(err.message));
+        return;
+    }
+    if (el.dataset.inj !== undefined) {
+        const list = [...(settings().inject || [])], i = Number(el.dataset.inj), f = el.dataset.f;
+        if (!list[i]) return;
+        list[i] = { ...list[i], [f]: f === 'on' ? el.checked : f === 'depth' || f === 'order' ? Number(el.value) || 0 : el.value };
+        setSetting('inject', list);
+        if (f === 'pos' || f === 'on') render();
+        return;
+    }
     const val = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range') ? Number(el.value) : el.value;
     if (el.dataset.rel) { const [a, b] = el.dataset.rel.split('|'); setRelType(a, b, el.value); return render(); }
     if (el.dataset.set) { setSetting(el.dataset.set, val); if (el.dataset.set === 'theme') applyTheme(); return render(); }
@@ -1271,7 +1517,10 @@ function onChange(e) {
         const a = db.accounts[el.dataset.acc];
         if (!a) return;
         let v = val;
-        if (el.dataset.field === 'handle') v = cleanHandle(v) || a.handle;
+        if (el.dataset.field === 'handle') {
+            v = cleanHandle(v) || a.handle;
+            if (handleTaken(v, el.dataset.acc)) { toast(`@${v}는 이미 다른 계정이 쓰고 있어요`); el.value = a.handle; return; }
+        }
         const langChanged = el.dataset.field === 'lang' && v !== (a.lang || '');
         a[el.dataset.field] = v;
         if (langChanged && a.bio) rewriteBio(el.dataset.acc).then(render).catch((err) => toast(`소개를 못 바꿨어요: ${err.message}`));
@@ -1310,6 +1559,13 @@ function addMenu() {
     eventSource.on(eventTypes.GENERATION_STARTED, (_t, _o, dry) => { if (!dry) mainBusy = true; });
     for (const ev of [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED]) eventSource.on(ev, () => { mainBusy = false; });
     eventSource.on(eventTypes.APP_READY, addMenu);
+    // 본편 대화·카드·로어북이 바뀌면 캐시를 비움 (읽기만 함)
+    for (const ev of [eventTypes.CHAT_CHANGED, eventTypes.MESSAGE_RECEIVED, eventTypes.MESSAGE_SENT, eventTypes.MESSAGE_EDITED, eventTypes.MESSAGE_DELETED]) if (ev) eventSource.on(ev, () => storyCache.clear());
+    for (const ev of [eventTypes.WORLDINFO_UPDATED, eventTypes.CHARACTER_EDITED]) if (ev) eventSource.on(ev, () => { bookCache.clear(); fullNameCache.clear(); });
+    eventSource.on(eventTypes.CHARACTER_EDITED, () => storyCache.clear());
+    const flush = () => { if (saveTimer) writeDb(); };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
     setInterval(() => { tick(); if (panel && !panel.hidden && !view.sheet && !panel.querySelector('textarea:focus,input:focus')) render(); }, 60_000);
     setTimeout(tick, 15_000);
     if (!db.ntAt) { db.ntAt = Date.now(); saveDb(); }
