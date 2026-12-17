@@ -31,7 +31,7 @@ Reply, Repost and Like only posts in [Timeline], using that post's exact #number
 const FINAL_CHECK = `[Before you write]
 - Only public, platform-native content a standard user could see. Strangers know each other only from public info (name, @username, bio, posts); a stranger who shares a first name with someone in {{char}}'s notes is a different person.
 - ${PERSPECTIVE}
-- Hashtags only if {{char}} would really use them. Don't repeat what {{char}} already posted.
+- Your bio and everything you posted or replied before are background only: don't repeat them or copy their wording, emoji or catchphrases. Write fresh; emoji and hashtags only now and then, if {{char}} would really use them.
 - {{timeline}} {{lang}}
 - Output only the activity in the format above, no notes or explanations.`;
 
@@ -1213,6 +1213,7 @@ const ANSWER = `You are {{name}} (@{{handle}}) on a short-post app (like Twitter
 - User's SNS account: {{who}}
 - Stay consistent with what you said before in this thread, in {{name}}'s own voice (slang, humor, punctuation from their notes).
 - Their reply may be written in Korean, but treat it exactly as if they wrote in your language. Never mention, notice or react to Korean, translation or what language anyone uses, and never echo or translate their words back.
+- Your bio and everything you posted or replied before are background only: don't copy their wording, emoji or catchphrases. Write fresh; emoji only now and then, if {{name}} would really use one.
 - In {{lang}}, under 280 characters, public-facing only.
 - If {{name}} wouldn't respond, answer with only: -
 Write only the reply.`;
