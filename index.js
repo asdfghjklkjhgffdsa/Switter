@@ -1271,6 +1271,10 @@ let noteBox = null;
 function notify(by, title, body) {
     if (!isOn() || !settings().notify) return;
     if (panel && !panel.hidden) return;   // Switter를 보고 있으면 안 띄움
+    banner(title, body, 9000);
+}
+// 알림 모양 배너 (새 글 알림, 그리고 "복사했어요"·오류 같은 짧은 안내도 같은 모양으로)
+function banner(title, body, ms) {
     if (!noteBox) { noteBox = document.createElement('div'); noteBox.id = 'switter-notes'; document.body.appendChild(noteBox); }
     const el = document.createElement('div');
     el.className = 'swn';
@@ -1278,7 +1282,7 @@ function notify(by, title, body) {
         <div class="swn-body"><div><b>${esc(title)}</b>${body ? `<span>${esc(String(body).replace(/\s+/g, ' ').slice(0, 120))}</span>` : ''}</div></div>`;
     const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 250); };
     el.addEventListener('click', close);
-    setTimeout(close, 9000);
+    setTimeout(close, ms);
     noteBox.prepend(el);
     while (noteBox.children.length > 3) noteBox.lastChild.remove();
 }
@@ -1380,7 +1384,7 @@ function setEnabled(v) {
 let view = { stack: [{ t: 'home' }], sheet: null, replyTo: null, busy: '', ideas: [], replyOpen: false, drafts: {}, zoom: null, meDraft: null, avMode: '' };
 let panel = null;
 const PAGE = 40;   // 한 번에 보여 줄 글 수 (내리면 더)
-function toast(msg) { (window.toastr || console).info?.(msg, 'Switter'); }
+function toast(msg) { if (typeof document.createElement !== 'function' || !document.body) return (window.toastr || console).info?.(msg, 'Switter'); banner(String(msg).slice(0, 300), '', /실패|못|오류|확인할 수 없/.test(msg) ? 6000 : 2500); }
 const top_ = () => view.stack[view.stack.length - 1];
 const curScroll = () => panel?.querySelector('.sw-page .sw-scroll')?.scrollTop || 0;
 // 다른 화면으로 갈 때 지금 위치를 적어 두고, 돌아오면 그 자리로
@@ -1506,7 +1510,7 @@ async function openPanel() {
     render(true);
 }
 let avFile = null;
-function closePanel() { if (panel) { panel.hidden = true; view.sheet = null; view.zoom = null; } }
+function closePanel() { if (panel) { panel.hidden = true; view.sheet = null; view.zoom = null; panel.classList.remove('sw-kb'); panel.style.removeProperty('height'); panel.style.removeProperty('top'); unshift(); } }
 function applyTheme() {
     if (!panel) return;
     const t = settings().theme;
@@ -2364,7 +2368,7 @@ function restoreProfile() {
 // 모바일 키보드: 실제로 보이는 화면(visualViewport)에 패널을 맞춤 → 입력창이 키보드 바로 위에 붙고, 키보드가 열리면 아래 탭바는 숨김
 function fitViewport() {
     const vv = window.visualViewport;
-    if (!panel || !vv) return;
+    if (!panel || !vv || panel.hidden) return;   // 스위터가 닫혀 있으면 실리 화면엔 손대지 않음
     if (!matchMedia('(max-width: 600px)').matches) { panel.style.removeProperty('height'); panel.style.removeProperty('top'); panel.classList.remove('sw-kb'); return; }
     panel.style.height = `${Math.round(vv.height)}px`;
     panel.style.top = `${Math.round(vv.offsetTop)}px`;
@@ -2372,9 +2376,16 @@ function fitViewport() {
     if (kb !== panel.classList.contains('sw-kb')) {
         panel.classList.toggle('sw-kb', kb);
         const f = document.activeElement;   // 입력창이 가려지지 않게
-        if (kb && f && panel.contains(f)) requestAnimationFrame(() => f.scrollIntoView?.({ block: 'nearest' }));
+        if (kb && f && panel.contains(f)) requestAnimationFrame(() => {   // 패널 안 스크롤만 움직임 (scrollIntoView는 실리 페이지까지 밀어 올림)
+            const box = f.closest('.sw-scroll'); if (!box) return;
+            const r = f.getBoundingClientRect(), b = box.getBoundingClientRect();
+            if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 12; else if (r.top < b.top) box.scrollTop -= b.top - r.top + 12;
+        });
     }
+    if (!kb) unshift();
 }
+// 아이폰: 키보드가 뜰 때 사파리가 페이지 전체를 밀어 올리고 안 돌려놔서 실리 위아래가 까맣게 남음 → 키보드가 내려가면 원래 자리로
+function unshift() { if (window.scrollY || window.scrollX || document.scrollingElement?.scrollTop) { window.scrollTo(0, 0); if (document.scrollingElement) document.scrollingElement.scrollTop = 0; } }
 (async function init() {
     settings();
     window.visualViewport?.addEventListener('resize', fitViewport);
