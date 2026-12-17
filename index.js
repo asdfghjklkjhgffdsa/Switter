@@ -14,40 +14,26 @@ const ctx = () => SillyTavern.getContext();
 const lf = () => SillyTavern.libs?.localforage || window.localforage;
 
 // 글 올리기 기본 프롬프트 (설정 → 글 프롬프트에서 고칠 수 있음)
-const DEFAULT_POST_PROMPT = `Show who {{char}} is online purely through their public social media activity. Posts, replies, reposts, and silent reactions like likes — each one reveals {{char}}'s tone, platform habits, which account they use, and what they choose to share.`;
+const DEFAULT_POST_PROMPT = `You are {{char}}, using a short-post app in your own world. Stay true to {{char}}'s personality, knowledge, relationships and how they would naturally present themselves online. Use only what {{char}} would know. Decide what {{char}} would naturally choose to share publicly right now.`;
 
 // 우리 확장 형식 (프롬프트 뒤에 항상 붙음: 이 형식이라야 화면에 올라감)
 const PERSPECTIVE = "Use each character's own knowledge and relationships. Only assume shared history when established. The user's SNS account is a separate person from any main-story persona.";
+// 3단: 맨 위(시스템) 역할 + 형식 → 중간(내용) 카드…성격 → 맨 아래 짧은 최종 확인
 const APP_RULES = `# Format
-Write {{char}}'s activity on the app right now — whatever {{char}} would naturally do: 1 to 3 items, separated by a line with only ***.
-## Original Post
-**{{char}}** @{{handle}} · {{clock}}
-post content
-[Link: optional title or URL]
-## Thread follow-up (an Original Post that continues one of {{char}}'s own posts)
-[Thread: #number]
-post content
-— only when that thing has a believable result or change by now (hours or days later). Stay consistent with what the thread already said and add what's new.
-## Reply
-[Reply: #number @username]
-reply content
-## Repost
-[Repost: #number @username]
-optional comment
-## Like
-[Like: #number @username]
-## Bio (optional, at most once)
-[Action: Updated bio | "new bio"] — only if {{char}} would really change their bio now (their life or mood changed). The bio is {{char}}'s own self-introduction in their own words, not a description of them.
-# Rules
-- Only public-facing, platform-native content a standard user could see.
-- Reply, Repost and Like only posts shown in [Timeline], using that post's #number and its author's @username exactly. Never invent other accounts. Don't reply to posts marked "no reply".
-- Strangers only know each other through publicly available information (name, @username, bio, posts). If {{char}}'s own notes mention someone with the same first name as a stranger, that's a different person.
-- No [Media:] lines. Hashtags only if {{char}} would really use them.
+Write 1 to 3 items of {{char}}'s activity on the app right now, separated by a line with only ***. Each item is one of:
+- Original Post: **{{char}}** @{{handle}} · {{clock}} on the first line, then the post. Optional last line: [Link: title or URL]
+- Thread follow-up: [Thread: #number], then the post. Only when something has believably changed since (hours or days later); stay consistent with the thread.
+- Reply: [Reply: #number @username], then the reply.
+- Repost: [Repost: #number @username], then an optional comment.
+- Like: [Like: #number @username]
+- Bio change (at most once, only if their life or mood really changed): [Action: Updated bio | "new bio"] — their own self-introduction, not a description of them.
+Reply, Repost and Like only posts in [Timeline], using that post's exact #number and @username. Never invent accounts. Skip posts marked "no reply".`;
+const FINAL_CHECK = `[Before you write]
+- Only public, platform-native content a standard user could see. Strangers know each other only from public info (name, @username, bio, posts); a stranger who shares a first name with someone in {{char}}'s notes is a different person.
 - ${PERSPECTIVE}
-- Don't repeat what {{char}} already posted.
-- {{timeline}}
-- {{lang}}
-- Output only the activity in this format. No notes, no explanations.`;
+- Hashtags only if {{char}} would really use them. Don't repeat what {{char}} already posted.
+- {{timeline}} {{lang}}
+- Output only the activity in the format above, no notes or explanations.`;
 
 const DEFAULTS = {
     auto: true,            // 알아서 올리기
@@ -64,6 +50,7 @@ const DEFAULTS = {
     theme: 'auto',         // auto | light | dark
     postPrompt: '',        // '' = 기본 프롬프트
     trPrompt: '',          // '' = 기본 번역 프롬프트
+    debug: false,          // 디버그 모드: 모델 요청·답·에러를 기록 (설정 맨 아래)
     inject: [],            // 추가 시스템 프롬프트 [{ id, text, pos: before|after|depth, depth, order, on }]
     enabled: true,         // Switter 전체 켜기 (끄면 AI 요청·자동 활동·알림 모두 멈춤, 데이터는 그대로)
     timeMode: 'char',      // 글 속 시각: char = 캐릭터가 사는 곳 시각, me = 내 기기 시각
@@ -86,23 +73,16 @@ const store = createStore(() => ctx().getRequestHeaders());
 const migrationKey = () => 'switter:v2:migrated:' + owner;
 const pendingPrefix = () => 'switter:v2:pending:' + encodeURIComponent(owner) + ':';
 // Lock user edits only during a server write. Reading, scrolling and closing stay available.
-let writing = false;
+let writing = false, savingTimer = null;
 function updateWriteState() {
     if (!panel) return;
     panel.setAttribute('aria-busy', String(writing));
-    const status = panel.querySelector('.sw-saving');
-    if (status) status.hidden = !writing;
-    for (const el of panel.querySelectorAll('input:not(#sw-q),textarea,select')) {
-        if (writing && !el.dataset.swLock) {
-            const prop = el.matches('select,[type=range],[type=checkbox],[type=radio]') ? 'disabled' : 'readOnly';
-            if (el[prop]) continue;
-            el.dataset.swLock = prop;
-            el[prop] = true;
-        } else if (!writing && el.dataset.swLock) {
-            el[el.dataset.swLock] = false;
-            delete el.dataset.swLock;
-        }
-    }
+    const status = panel.querySelector('.sw-saving');   // "저장 중…"은 3초 넘게 걸릴 때만
+    clearTimeout(savingTimer);
+    if (status && !writing) status.hidden = true;
+    else if (status && status.hidden) savingTimer = setTimeout(() => { const st = panel?.querySelector('.sw-saving'); if (st && writing) st.hidden = false; }, 3000);
+    // 저장은 뒤에서: 저장 중에도 입력·조작을 막지 않음 (그 사이 바뀐 건 병합돼서 다음 저장에 같이 감). 예전 잠금이 남아 있으면 풀기만
+    for (const el of panel.querySelectorAll('[data-sw-lock]')) { el[el.dataset.swLock] = false; delete el.dataset.swLock; }
 }
 async function commitChange(change) {
     writing = true;
@@ -114,11 +94,9 @@ async function commitChange(change) {
         updateWriteState();
     }
 }
+// eslint-disable-next-line no-unused-vars
 function blockedDuringSave(d) {
-    if (!writing) return false;
-    if (d.now && drafting.has(d.now)) return false;
-    if (d.act) return !['home', 'close', 'sheet-close', 'zoom-close', 'reply-open', 'me-av-view', 'cp-orig', 'cp-ko', 'cp-both', 'save-img'].includes(d.act);
-    return !(d.back || d.go || d.open || d.profile || d.tab || d.share || d.zoom);
+    return false;   // 저장 중에도 막지 않음 (백그라운드 저장)
 }
 function serial(fn) {
     const next = queueSync.then(fn);
@@ -166,7 +144,7 @@ function saveDb() {
     generation++;
     journal({ base, data: snapshot(), at: Date.now() });
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(writeDb, 400);
+    saveTimer = setTimeout(writeDb, 2500);   // 연속 변경은 모아서 한 번에 (그 사이 닫아도 브라우저 임시 저장으로 복구)
 }
 function writeDb() {
     clearTimeout(saveTimer); saveTimer = null;
@@ -360,9 +338,134 @@ function fill(text, ch) {
 }
 // 캐릭터 시트: 요약 없이 원문 그대로 (설명·성격·상황). 길어도 자르지 않게 넉넉히 (25,000자)
 const CARD_MAX = 25000;
+// 카드 = 배경·유저와의 관계(원문 그대로) + 맨 아래 성격·말투 — 성격이 긴 카드 안에 묻히지 않게 따로 떼어 끝에 둠
 function cardText(ch) {
-    const parts = [ch.description, ch.personality, ch.scenario].map((x) => fill(x, ch).trim()).filter(Boolean);
-    return parts.join('\n\n').slice(0, CARD_MAX);
+    const { rest, persona } = cardParts(ch);
+    return (rest + (persona ? `\n\n[${ch.name}'s personality and voice — how they act and write]\n${persona}` : '')).slice(0, CARD_MAX);
+}
+// 한 사람 칸: 배경·관계 → 로어 → 맨 아래 성격·말투
+function withPersona(ch, lore) {
+    const { rest, persona } = cardParts(ch);
+    return `${rest}${lore ? `\nBackground: ${lore}` : ''}${persona ? `\n[${ch.name}'s personality and voice — how they act and write]\n${persona}` : ''}`;
+}
+// 글 쓰기용: 성격·말투를 프롬프트 맨 끝에 따로 넣을 때
+const partsMemo = new Map();   // 한 번 나눈 카드는 기억해 뒀다 씀 (카드 설명란·직접수정·이름이 그대로면)
+function cardParts(ch) {
+    const id = [ch.avatar, ch.name, ch.description || '', JSON.stringify(db.accounts[ch.avatar]?.cuts || []), personaFor(ch.avatar)?.name || ''].join('\u0001');
+    if (partsMemo.has(id)) return partsMemo.get(id);
+    if (partsMemo.size > 200) partsMemo.clear();
+    const v = cardPartsRaw(ch);
+    partsMemo.set(id, v);
+    return v;
+}
+function cardPartsRaw(ch) {
+    const r0 = splitCard({ description: ch.description || '' }, true, db.accounts[ch.avatar]?.cuts);
+    const r = { persona: fill(r0.persona, ch), background: fill(r0.background, ch), user: fill(r0.user, ch) };   // 나눈 뒤에 이름 채움 ({{user}}로 관계 줄을 찾아서)
+    const rest = [r.background, r.user].filter((x) => x.trim()).join('\n\n');
+    if (r.persona.trim()) return { rest, persona: r.persona.trim() };
+    // 제목이 없는 카드: 예전처럼 카드 전체 + 말투 부분만 꺼내서
+    const v = voiceOf(ch);
+    return { rest, persona: v };
+}
+// 카드 원문을 제목 기준으로 세 칸(성격·배경·유저 관계)에 나눔 — AI 없이, 원문 그대로, 길이 제한 없음
+// 제목 → 칸. 성격·배경을 분명히 말하는 제목만 정하고, 모르는 제목은 null (위 제목을 따라감)
+const PERSONA_RE = /personalit|psych|emotion|mental|behavio|habit|manner|speech|speak|dialog|voice|talk|tone|belief|values?\b|drive|conflict|weakness|flaw|strength|at (his|her|their) (best|worst)|love language|likes|dislikes|quirk|fear|guidance|portray|goal|motivation|archetype|trait|tick|temper|attitude|성격|말투|화법|어투|말버릇|습관|행동|심리|감정|가치관|좋아하|싫어하|버릇|성향|태도|특징/i;
+const BACK_RE = /basic|overview|appearance|looks?\b|physical|body|background|backstory|history|past\b|family|relation|connection|friends?\b|occupation|job|career|work|school|education|setting|world|location|residence|home|identity|profile|wardrobe|outfit|cloth|stats?\b|information|info\b|details?\b|외모|배경|과거|가족|관계|직업|설정|세계관|기본|정보|프로필|인물/i;
+function kindOf(h) {
+    if (/\{\{user\}\}|\buser\b/i.test(h)) return "user";
+    if (/sex|kink|intimacy|nsfw|성적/i.test(h)) return "background";   // 성적 내용은 행동·습관 제목이어도 배경 쪽
+    if (/personal (info|detail|data|stat)/i.test(h)) return "background";   // Personal Information = 인적 사항
+    if (PERSONA_RE.test(h)) return "persona";
+    if (BACK_RE.test(h)) return "background";
+    return null;
+}
+const KIND = (h) => kindOf(h) || "background";
+// 제목 줄: "# X", "> X", "> ### X", "**X**", "### **X**", "[X]", "<x>"(칸 이름일 때) / 소제목: "**X:**" (줄 전체가 굵은 글씨 + 콜론)
+// rank: 작을수록 큰 제목 (> · [ · < = 0, # 수만큼, ** = 7, **X:** = 8)
+function lineType(l) {
+    const s = l.trim();
+    if (!s || s.length > 80) return null;
+    const tag = s.match(/^<([\w{} .'-]{1,40})>$/);
+    if (tag && !tag[1].startsWith('/') && kindOf(tag[1])) return { head: tag[1].trim(), mark: "<", rank: 0 };
+    const close = s.match(/^<\/([\w{} .'-]{1,40})>$/);
+    if (close && kindOf(close[1])) return { close: true };   // </personality>: 그 칸 끝
+    if (/^<\/?[\w{} .'-]{1,40}>$/.test(s) || /^(-{3,}|⸻+|\*{3,}|_{3,})$/.test(s)) return { skip: true };
+    const br = s.match(/^\[([^\]]{1,40})\]$/);
+    if (br) return { head: br[1].replace(/[:：]\s*$/, "").trim(), mark: "[", rank: 0 };
+    const sub = s.match(/^\*\*([^*]{1,60}?):?\*\*:?$/);
+    if (sub && /:\s*\**$/.test(s)) return { sub: sub[1].replace(/:$/, "").trim() };   // **Wardrobe:** 같은 소제목
+    const m = s.match(/^(?:>\s*)?(#{1,6})\s*(.+)$/) || s.match(/^>\s*()(.+)$/) || (sub && [s, "", sub[1]]);
+    if (!m) return null;
+    const t = m[2].replace(/\*+/g, "").replace(/[:：]\s*$/, "").trim();
+    const mark = s[0] === ">" ? ">" : s[0] === "#" ? "#" : "*";
+    const rank = mark === "#" ? m[1].length : mark === ">" ? (m[1] ? m[1].length : 0) : 7;
+    return t && t.length <= 60 ? { head: t, mark, rank } : null;
+}
+const USER_LINE = /^\s*[-•*]?\s*(\*\*)?\s*(with\s+)?\{\{user\}\}\s*(\*\*)?\s*[:\-–—(]/i;
+const cutKey = (l) => String(l || '').trim().slice(0, 60);   // 직접 끊은 줄 = 그 줄 앞 60자 + 몇 번째로 나온 줄인지
+// cuts: 직접 수정 [{ at, n, to }] — 그 줄부터 다음 제목·다음 표시까지 그 칸 / trace: 줄마다 어느 칸인지 (직접 수정 화면용)
+function splitCard(card, two = false, cuts = null, trace = null) {   // two: 성격 / 배경 두 칸만 ({{user}} 줄·칸은 원래 자리에 둠)
+    const out = { persona: [], background: [], user: [] };
+    if (two) out.user = out.background;   // 두 칸: {{user}} 칸은 배경에 (제자리 순서대로)
+    const run = (text, start, main = false) => {
+      let cur = start, manual = null;
+      const stack = [];   // 위 제목들 [{ rank, kind }] — 모르는 하위 제목은 위 제목 칸을 따라감
+      const seen = {};
+      const top = () => stack.length ? stack[stack.length - 1].kind : start;
+      const enter = (rank, explicit) => {
+          while (stack.length && stack[stack.length - 1].rank >= rank) stack.pop();
+          const up = top();
+          const kind = up === "user" && explicit !== "user" ? "user" : explicit || up;   // 유저 칸 아래 소제목은 유저 칸 그대로
+          stack.push({ rank, kind });
+          return kind;
+      };
+      for (const l of String(text || "").replace(/\r/g, "").split("\n")) {
+        const t = lineType(l);
+        if (t?.close) { stack.length = 0; cur = start; }
+        if (t?.skip || t?.close) { if (main) trace?.push({ l, kind: null }); continue; }
+        let dest = cur, txt = l, edge = false;
+        if (t?.head) { cur = dest = enter(t.rank, kindOf(t.head)); txt = l.trim(); edge = true; }
+        else if (t?.sub) {
+            const k = kindOf(t.sub);
+            if (k === "user") dest = cur = "user";
+            else if (k) { cur = dest = enter(8, k); edge = true; }   // **Personality:** 처럼 칸을 말하는 소제목은 칸을 바꿈
+            else cur = dest = top();
+            txt = l.trim();
+        }
+        else if (!two && cur !== "user" && USER_LINE.test(l)) { dest = "user"; txt = l.trim(); }   // 다른 칸 안의 "{{user}}: …" 줄
+        const key = main && cutKey(l);
+        const occ = key ? (seen[key] = (seen[key] ?? -1) + 1) : 0;
+        const cut = key && cuts?.length ? cuts.find((c) => c.at === key && (c.n == null || c.n === occ)) : null;
+        if (main && edge) manual = null;   // 자동 제목이 나오면 직접 표시는 거기까지
+        if (cut) manual = cut.to;
+        const fin = manual || dest;
+        out[fin].push(txt);
+        if (main) trace?.push({ l, kind: two && fin === "user" ? "background" : fin, edge, cut: cut?.to || "", occ });
+      }
+    };
+    run(card.description, "background", true);
+    if (card.personality?.trim()) { out.persona.push("Personality:"); run(card.personality, "persona"); }
+    if (card.scenario?.trim()) { out.background.push("Scenario:"); run(card.scenario, "background"); }
+    const join = (a) => a.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    return { persona: join(out.persona), background: join(out.background), user: two ? "" : join(out.user) };
+}
+
+// 카드 안의 말투 부분(Speech·Dialogue·Voice·말투 같은 제목 아래)과 예시 대화를 앞으로 꺼냄 — 긴 카드 끝에 묻혀 말투가 흐려지지 않게
+function voiceOf(ch) {
+    const text = [ch.description].map((x) => fill(x || '', ch)).join('\n');
+    const lines = text.split('\n'), out = [];
+    const head = (l) => /^\s*(?:[>#*\[<-]+\s*)?[A-Za-z가-힣 '/&]{0,30}(speech|dialogue|voice|talks?|speaking|tone|말투|대사|화법)[A-Za-z가-힣 '/&]{0,20}\s*[\]>:*]*\s*$/i.test(l)
+        || /^\s*[-*]?\s*(speech|dialogue|voice|speaking style|말투|화법)[^:]{0,20}:/i.test(l);
+    const isHeader = (l) => /^\s*(?:>|#{1,4}\s|-{3,}\s*$|\*\*[^*]{1,40}\*\*\s*$|\[[^\]]{1,40}\]\s*$|<[^>]{1,40}>\s*$)/.test(l);
+    for (let i = 0; i < lines.length; i++) {
+        if (!head(lines[i])) continue;
+        const sec = [lines[i]];
+        let j = i + 1;
+        for (; j < lines.length && sec.length < 14; j++) { if (isHeader(lines[j]) && !head(lines[j])) break; sec.push(lines[j]); }
+        out.push(sec.join('\n').trim());
+        i = j - 1;   // 이어지는 말투 제목(예: SPEECH → SPEECH EXAMPLES)을 두 번 넣지 않게
+    }
+    return [...new Set(out)].join('\n').slice(0, 1200);   // 카드 설명란만 씀 (별도 예시 대화 칸은 안 씀)
 }
 const avatarUrl = (key) => (key === 'me' ? db.me.avatar || personaAvatar() : ctx().getThumbnailUrl('avatar', key));
 // 사진을 256px 정사각형으로 줄여서 저장 (브라우저 저장소)
@@ -455,7 +558,7 @@ function llm(system, user, len = 700, temp, { translation = false, signal = null
         if (!out) throw new Error('모델이 빈 답을 줬어요');
         return out;
     };
-    const once = async (len) => {
+    let once = async (len) => {
         const c = ctx();
         const s = settings();
         const id = (translation && s.translationProfile) || s.profile;
@@ -474,9 +577,51 @@ function llm(system, user, len = 700, temp, { translation = false, signal = null
         }
         return String(r || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     };
+    const once0 = once;
+    once = async (n) => {   // 디버그 모드: 요청·답·에러 기록
+        if (!settings().debug) return once0(n);
+        const s = settings(), id = (translation && s.translationProfile) || s.profile;
+        let pname = '';
+        try { pname = ctx().ConnectionManagerRequestService?.getSupportedProfiles()?.find((x) => x.id === id)?.name || ''; } catch { /* */ }
+        const e0 = { at: Date.now(), kind: translation ? '번역' : '생성', profile: pname || (id ? id : '지금 연결 그대로'), max: n, system, user, out: '', err: '', ms: 0 };
+        const t0 = Date.now();
+        try { e0.out = await once0(n); return e0.out; }
+        catch (e) { e0.err = errText(e); console.error('[Switter debug] 요청 실패', e); if (!/AbortError/.test(e0.err)) toast(`요청 실패: ${e0.err.slice(0, 300)}`); throw e; }
+        finally { e0.ms = Date.now() - t0; if (e0.err && !/AbortError/.test(e0.err)) logError(e0); }
+    };
     const p = queue.then(run, run);
     queue = p.catch(() => {});
     return p;
+}
+// 에러를 최대한 자세히 (상태 코드·서버가 준 내용까지)
+function errText(e, depth = 0) {
+    if (depth > 4) return '…';
+    if (e == null) return '(알 수 없는 에러)';
+    if (typeof e === 'string') return e;
+    const bits = [e.name && e.name !== 'Error' ? e.name : '', e.message || ''];
+    for (const k of ['status', 'statusText', 'code', 'error', 'response', 'details', 'cause']) {
+        const v = e[k];
+        if (v == null || v === '') continue;
+        if (v instanceof Error || (typeof v === 'object' && v.message)) { bits.push(`${k} → ${errText(v, depth + 1)}`); continue; }   // 실리는 진짜 에러를 cause 안에 감쌈
+        try { bits.push(`${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`); } catch { bits.push(`${k}: ${String(v)}`); }
+    }
+    return bits.filter(Boolean).join('\n') || String(e);
+}
+const debugLog = [];
+function logError(e0) { debugLog.unshift(e0); debugLog.length = Math.min(debugLog.length, 30); console.log('[Switter debug]', e0); if (top_()?.t === 'debug') render(); }   // 디버그 기록 (화면 열려 있는 동안만, 최근 30개)
+function debugPage() {
+    const sz = (t) => `${String(t || '').length.toLocaleString()}자`;
+    const box = (title, t) => t ? `<div class="sw-gh">${title} · ${sz(t)}</div><div class="sw-card pad"><div class="sw-cardtxt">${esc(t)}</div></div>` : '';
+    const rows = debugLog.map((e, i) => {
+        const open = view.dbgOpen === i;
+        const head = `<div class="sw-cell link" data-act="dbg-open" data-i="${i}"><span class="sw-cl"><span class="sw-lt" style="color:${e.err ? '#ff3b30' : 'inherit'}">${e.err ? '실패' : '성공'} · ${e.kind} · ${new Date(e.at).toLocaleTimeString()}</span><small>${esc(e.profile)} · 프롬프트 ${sz(e.system + e.user)} · 최대 ${e.max}토큰 · ${(e.ms / 1000).toFixed(1)}초${e.err ? '' : ` · 답 ${sz(e.out)}`}</small>${e.err ? `<small style="color:#ff3b30">${esc(e.err.split('\n')[0].slice(0, 120))}</small>` : ''}</span>${ic('chev', 'chev' + (open ? ' open' : ''))}</div>`;
+        return `<div class="sw-grouped">${head}${open ? `<div class="sw-cell link" data-act="dbg-copy" data-i="${i}"><span class="sw-cl accent">이 기록 복사 (에러·프롬프트 전부)</span></div>` : ''}</div>` + (open ? box('에러', e.err) + box('시스템', e.system) + box('내용', e.user) : '');
+    }).join('');
+    return `${navbar('오류 기록', debugLog.length ? '<span class="sw-textbtn" data-act="dbg-copyall" style="white-space:nowrap">전체 복사</span><span class="sw-textbtn" data-act="dbg-clear" style="white-space:nowrap">지우기</span>' : '')}
+        <div class="sw-scroll sw-grouped">
+            <div class="sw-gf">${settings().debug ? '실패한 모델 요청만 에러와 프롬프트를 남겨요 (최근 30개). 실리 화면을 새로고침하면 사라져요. 브라우저 콘솔에도 [Switter debug]로 찍혀요.' : '디버그 모드가 꺼져 있어요. 설정 맨 아래에서 켜면 그때부터 기록해요.'}</div>
+            ${rows || '<div class="sw-empty small">오류가 없어요.</div>'}
+        </div>`;
 }
 
 // ── 언어: 캐릭터마다 ('' = 기본 글 언어). 한국어는 번역 없음 ──
@@ -531,7 +676,7 @@ function translationRow(p, s) {
 }
 async function retryTranslation(id) {
     const p = db.posts.find(x => x.id === id);
-    if (writing || !p || !untranslated(p) || !isOn() || translating.has(id)) return;
+    if (!p || !untranslated(p) || !isOn() || translating.has(id)) return;
     const item = { by: p.by, text: p.text };
     translating.add(id);
     try {
@@ -783,7 +928,7 @@ async function follow(key) {
 // 팔로우 끊기: 고른 관계와 이미 보인 글은 남기고, 아직 안 보인(예약된) 글·답글은 지움
 function unfollow(key) {
     delete db.accounts[key];
-    const now = Date.now();
+    const now = db.offAt ? Math.min(Date.now(), db.offAt) : Date.now();   // 꺼 둔 동안 시간이 지난 예약도 아직 안 보인 것 (다시 켜면 미뤄져서 나타남)
     db.posts.filter((p) => p.by === key && p.at > now).map((p) => p.id).forEach(removePost);
     saveDb();
 }
@@ -873,12 +1018,13 @@ async function draft(key, force = false, job = null) {
     const persona = personaFor(key);
     const fillAll = (t) => t.replace(/\{\{char\}\}/g, ch.name).replace(/\{\{user\}\}/g, U).replace(/\{\{handle\}\}/g, a.handle);
     const sys = fillAll((settings().postPrompt || DEFAULT_POST_PROMPT) + '\n\n' + APP_RULES)
-        .replace('{{clock}}', localTime(a, { hour: '2-digit', minute: '2-digit', hour12: false }))
+        .replace('{{clock}}', localTime(a, { hour: '2-digit', minute: '2-digit', hour12: false }));
+    const finalCheck = fillAll(FINAL_CHECK)
         .replace('{{timeline}}', `${settings().timeMode === 'me' ? 'Current time' : `Current time where ${ch.name} lives`}: ${localTime(a, { weekday: 'long', hour: 'numeric', minute: '2-digit' })}.`)
         .replace('{{lang}}', `Write in ${langOf(key)}.`)
         + (force ? '\n- Post something now: at least one Original Post.' : '');
     const user = [
-        `[About ${ch.name}]\n${cardText(ch)}`,
+        `[About ${ch.name}]\n${cardParts(ch).rest}`,
         lore && `[World notes]\n${lore}`,
         persona.desc && `[${U} — the person ${ch.name} talks with in the main story]\n${fill(persona.desc, ch).slice(0, 1200)}`,
         `[${ch.name}'s account] @${a.handle}${a.home ? ` · lives in ${a.home}` : ''}\nBio: ${a.bio || '(empty)'}`,
@@ -887,6 +1033,8 @@ async function draft(key, force = false, job = null) {
         older.length && `[Already posted about this week — pick something else]\n${older.map((p) => `- ${excerpt(p).slice(0, 70)}`).join('\n')}`,
         answered && `[Replies to ${ch.name}'s replies on others' posts]\n${answered}`,
         tl.length && `[Timeline — recent posts by others]\n${tl.map((p, i) => `#${i + 1} @${handle(p.by)} (${display(p.by)}, ${knows(key, p.by) ? relLine(key, p.by) : `stranger${p.by === 'me' ? '' : ''} — only their public profile${p.by === 'me' && db.me.bio ? ` (bio: "${db.me.bio}")` : p.by !== 'me' && db.accounts[p.by]?.bio ? ` (bio: "${db.accounts[p.by].bio}")` : ''}`})${canReply.has(p.id) ? '' : ' [no reply]'}: ${excerpt(p)}`).join('\n')}`,
+        cardParts(ch).persona && `[${ch.name}'s personality and voice — stay true to this in everything you write]\n${cardParts(ch).persona}`,
+        finalCheck,
     ].filter(Boolean).join('\n\n');
     const alive = () => still(key, st) && isOn() && (!job || (drafting.get(key) === job && db.accounts[key]?.job === job.id && !job.ctrl.signal.aborted));
     const raw = await llm(sys, user, 900, 0.95, { signal: job?.ctrl.signal });
@@ -951,6 +1099,7 @@ const REPLIES = `Write the replies that appear under this post on a short-post a
 - Each person listed (other than the poster) decides whether and how they would naturally reply — at most once — true to their personality, knowledge and relationship with the poster. Then the poster may answer {{backs}}, if and how they naturally would.
 - Strangers only know each other through publicly available information (name, @username, bio, this post and thread). If someone's own notes mention a person with the same first name as the poster, that's a different person.
 - Each person writes in their own language (shown with each person), under 280 characters. Only public-facing replies.
+- Every reply sounds like that person — their own slang, swearing, humor, punctuation and attitude from their notes. No generic internet voice unless that's really how they talk.
 - Never write for anyone not listed.
 Answer with JSON only: {"replies":[{"by":"username","to":"post" or the number of the reply being answered (1-based),"text":""}]}`;
 const MAX_REPLIES = 5;
@@ -989,12 +1138,12 @@ async function makeReplies(post) {
     const known = keys.filter((k) => knows(k, post.by)), strangers = keys.filter((k) => !known.includes(k));
     // 고친 글 프롬프트가 있으면 답글에도 ({{char}} = 글쓴이)
     const custom = settings().postPrompt ? '\n\n' + settings().postPrompt.replace(/\{\{char\}\}/g, who(post.by).name).replace(/\{\{user\}\}/g, personaFor(post.by).name).replace(/\{\{handle\}\}/g, who(post.by).handle) : '';
-    const self = async (k, how, scan) => { const ch = charByKey(k), l = await lore(k, scan); return `### @${db.accounts[k].handle} (${ch.name}) — writes in ${langOf(k)}${how}\n${cardText(ch)}${l ? `\nBackground: ${l}` : ''}`; };
+    const self = async (k, how, scan) => { const ch = charByKey(k), l = await lore(k, scan); return `### @${db.accounts[k].handle} (${ch.name}) — writes in ${langOf(k)}${how}\n${withPersona(ch, l)}`; };
     const posterSelf = async (people) => {
         if (mePost) return `${pubInfo('me')} — the poster (user's SNS account)`;
         const sees = people.map((k) => `- @${db.accounts[k].handle} (${who(k).name}): ${knows(post.by, k) ? relLine(post.by, k) : 'a stranger — never met, only their public profile: ' + pubInfo(k)}`).join('\n');
         const l = await lore(post.by, `${post.text || ''}\n${people.filter((k) => knows(post.by, k)).map((k) => who(k).name).join(' ')}`);
-        return `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\nHow ${poster.name} sees the people replying:\n${sees}\n${cardText(posterCh)}${l ? `\nBackground: ${l}` : ''}`;
+        return `### @${poster.handle} (${poster.name}) — the poster — writes in ${langOf(post.by)}\nHow ${poster.name} sees the people replying:\n${sees}\n${withPersona(posterCh, l)}`;
     };
     const backLine = (list) => (list.length ? `the replies from ${list.map((k) => '@' + db.accounts[k].handle).join(' and ')} (one answer each)` : 'none of them (the poster writes nothing)');
     const out = [];
@@ -1062,7 +1211,7 @@ async function makeReplies(post) {
 // 내가 답글을 달면: 그 글(답글)의 주인이 답함
 const ANSWER = `You are {{name}} (@{{handle}}) on a short-post app (like Twitter) in your own world. Someone replied to you. ${PERSPECTIVE} Decide whether and how {{name}} would naturally respond.
 - User's SNS account: {{who}}
-- Stay consistent with what you said before in this thread.
+- Stay consistent with what you said before in this thread, in {{name}}'s own voice (slang, humor, punctuation from their notes).
 - Their reply may be written in Korean, but treat it exactly as if they wrote in your language. Never mention, notice or react to Korean, translation or what language anyone uses, and never echo or translate their words back.
 - In {{lang}}, under 280 characters, public-facing only.
 - If {{name}} wouldn't respond, answer with only: -
@@ -1090,7 +1239,8 @@ async function userReply(targetId, text) {
         .replace('{{who}}', known ? `@${meHandle()} is ${meName()} — to ${ch.name}: ${relLine(target.by, 'me')}.` : `@${meHandle()} is someone on the app you don't know personally${db.me.bio ? ` (their bio: "${db.me.bio}")` : ''} — a stranger: you only know what's public.`)
         .replace('{{lang}}', langOf(target.by))
         + (settings().postPrompt ? '\n\n' + settings().postPrompt.replace(/\{\{char\}\}/g, ch.name).replace(/\{\{user\}\}/g, personaFor(target.by).name).replace(/\{\{handle\}\}/g, a.handle) : '');   // 고친 글 프롬프트는 답글에도
-    const user = `[About you]\n${cardText(ch)}\n\n[Thread]\n${chain.map((x) => `@${who(x.by).handle}: ${x.text || excerpt(x)}`).join('\n')}\n@${meHandle()}: ${text}`;
+    const pp = cardParts(ch);
+    const user = `[About you]\n${pp.rest}${pp.persona ? `\n\n[Your personality and voice]\n${pp.persona}` : ''}\n\n[Thread]\n${chain.map((x) => `@${who(x.by).handle}: ${x.text || excerpt(x)}`).join('\n')}\n@${meHandle()}: ${text}`;
     const reply = String(await llm(sys, user, 300, 0.85)).replace(/^["“]|["”]$/g, '').replace(/^@\S+:\s*/, '').trim();
     if (!reply || /^[-–—.]+$/.test(reply) || reply.length > 400) return;
     const r = { id: uid(), by: target.by, text: reply, ko: '', at: Date.now() + rand(1, 6) * 60_000, parentId: mine.id, rootId, likes: Math.round(rand(0, 5)) };
@@ -1165,7 +1315,7 @@ async function tick() {
     ticking = true;
     const job = { id: uid(), ctrl: new AbortController(), auto: true };
     drafting.set(key, job); render();
-    const next = () => Date.now() + (24 / Math.max(0.2, a.perDay || 2)) * 3600_000 * rand(0.5, 1.5);
+    const next = () => Date.now() + (24 / Math.max(0.2, db.accounts[key]?.perDay || 2)) * 3600_000 * rand(0.5, 1.5);
     try {
         if (!await reserve(key, job)) return;
         await draft(key, false, job);   // 글 대신 좋아요·재게시만 해도 성공
@@ -1342,7 +1492,7 @@ async function openPanel() {
         avFile.addEventListener('change', () => {
             const f = avFile.files?.[0];
             avFile.value = '';
-            if (!f || writing) return;   // 고르다 취소: 원래 사진 그대로
+            if (!f) return;   // 고르다 취소: 원래 사진 그대로
             shrinkImage(f).then((url) => {
                 if (view.avMode === 'draft' && view.meDraft) view.meDraft.avatar = url;   // 프로필 수정 중: 저장 눌러야 반영
                 else { db.me.avatar = url; saveDb(); }
@@ -1648,6 +1798,41 @@ function settingsPage() {
             ${group('화면', cell('moon', '#1c1c1e', '테마', `<select data-set="theme">${opt('auto', '시스템 따라', s.theme)}${opt('light', '밝게', s.theme)}${opt('dark', '어둡게', s.theme)}</select>`)
                 + cell('textformat', '#007aff', '글씨 크기', `<select data-set="textSize">${[13, 14, 15, 16, 17, 18, 19].map((n) => opt(String(n), n === 15 ? '15 (기본)' : String(n), String(s.textSize || 15))).join('')}</select>`), '글·답글·번역 글씨가 같은 비율로 커지고 작아져요.')}
             ${group('', `<div class="sw-cell link danger" data-act="wipe">${sq('trash', '#ff3b30')}<span class="sw-cl">글 모두 지우기</span></div>`, 'Switter 글은 본편 프롬프트에 들어가지 않아요.')}
+            ${group('디버그', cell('gear', '#8e8e93', '디버그 모드', tog('debug'), '요청이 실패하면 자세한 에러를 띄우고 오류 기록에 남겨요')
+                + `<div class="sw-cell link" data-go="debug">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">오류 기록</span><small>${debugLog.length ? `${debugLog.length}개` : '없음'}</small></span>${ic('chev', 'chev')}</div>`)}
+        </div>`;
+}
+// 카드가 어떻게 나뉘어 들어가는지 보기 (읽기 전용) — 배경·유저 관계는 앞, 성격·말투는 맨 아래
+function sheetPage(k) {
+    const ch = charByKey(k);
+    if (!ch) return `${navbar('카드')}<div class="sw-scroll sw-grouped"><div class="sw-gf">카드를 찾을 수 없어요</div></div>`;
+    const a = db.accounts[k];
+    const cuts = a?.cuts || [];
+    if (view.cutEdit === k) {   // 직접 수정: 줄을 눌러 "여기부터 성격 / 배경"
+        const tr = [];
+        splitCard({ description: ch.description || '' }, true, cuts, tr);
+        const lines = tr.map((x, i) => {
+            if (!x.l.trim() || !x.kind) return '<div class="sw-ln gap"></div>';
+            const sel = view.cutSel === i;
+            const row = `<div class="sw-ln ${x.kind === 'persona' ? 'p' : 'b'}${x.edge ? ' h' : ''}${x.cut ? ' cut' : ''}${sel ? ' sel' : ''}" data-act="cut-pick" data-i="${i}">${x.cut ? `<span class="sw-cuttag">✂︎ ${x.cut === 'persona' ? '성격' : '배경'}</span>` : x.edge ? `<span class="sw-cuttag auto">${x.kind === 'persona' ? '성격' : '배경'}</span>` : ''}${esc(fill(x.l, ch))}</div>`;
+            return sel ? row + `<div class="sw-cutbar"><span data-act="cut-set" data-i="${i}" data-to="persona">여기부터 성격</span><span data-act="cut-set" data-i="${i}" data-to="background">여기부터 배경</span>${x.cut ? `<span data-act="cut-set" data-i="${i}" data-to="">표시 지우기</span>` : ''}</div>` : row;
+        }).join('');
+        return `${navbar(`${who(k).name}의 카드`, `<span class="sw-textbtn bold" data-act="cut-done" style="white-space:nowrap">완료</span>`)}
+            <div class="sw-scroll sw-grouped">
+                <div class="sw-gf">줄을 눌러 "여기부터 성격 / 배경"을 정해요. 다음 제목이나 다음 표시까지 그 칸에 들어가요. <b style="color:#af52de">보라</b>는 성격, <b style="color:#34c759">초록</b>은 배경이에요. 카드 내용은 바뀌지 않아요.</div>
+                <div class="sw-card pad sw-lines">${lines}</div>
+                ${cuts.length ? `<div class="sw-grouped"><div class="sw-cell link" data-act="cut-reset"><span class="sw-cl" style="color:#ff3b30">자동으로 되돌리기 (표시 ${cuts.length}개 지우기)</span></div></div>` : ''}
+            </div>`;
+    }
+    const { rest, persona } = cardParts(ch);
+    const noHead = !splitCard({ description: ch.description || '' }, true, cuts).persona.trim();
+    const box = (t) => `<div class="sw-card pad"><div class="sw-cardtxt">${t.trim() ? esc(t.trim()) : '<span style="color:var(--sub)">(없음)</span>'}</div></div>`;
+    const part = (title, t, note) => `<div class="sw-gh">${title} · ${t.trim().length.toLocaleString()}자</div>${box(t)}<div class="sw-gf">${note}</div>`;
+    return `${navbar(`${who(k).name}의 카드`, `<span class="sw-textbtn bold" data-act="cut-edit" data-key="${esc(k)}" style="white-space:nowrap">직접수정</span>`)}
+        <div class="sw-scroll sw-grouped">
+            <div class="sw-gf">카드 설명란(실리 메인에 보이는 시트)을 ${cuts.length ? `제목 기준으로 나누고, 직접 고친 ${cuts.length}곳을 반영한` : '제목 기준으로 나눈'} 거예요. 글·답글에는 배경 → 성격·말투 순서로 들어가요.</div>
+            ${part('배경 (유저와의 관계 포함)', rest, '외모·출신·사는 곳·인맥·세계관, 그리고 {{user}}와의 관계')}
+            ${noHead ? part('성격·말투 (자동으로 꺼낸 말투)', persona, '성격 칸이 비어서 카드 전체를 배경으로 쓰고, 말투 부분만 꺼내서 맨 아래에 넣어요. 직접 수정에서 성격 칸을 정할 수 있어요') : part('성격·말투 (맨 아래에 들어감)', persona, 'Personality·Behavior·Speech 같은 제목 아래 내용')}
         </div>`;
 }
 function relsPage(k) {
@@ -1731,17 +1916,18 @@ function editSheet(k) {
             + `<label class="sw-cell top">${sq('text', '#8e8e93')}<textarea class="sw-inline" rows="2" placeholder="소개" data-acc="${esc(k)}" data-field="bio">${esc(a.bio)}</textarea></label>`
             + `<div class="sw-cell link" data-handles="${esc(k)}">${sq('spark', '#af52de')}<span class="sw-cl accent">${esc(ch?.name || '')}가 지은 것 같은 아이디 추천</span>${busyH ? '<span class="sw-spin"></span>' : ''}</div>`
             + ideas)}
-        ${group('활동', cell('plane', '#007aff', '알아서 올리기', t('auto'))
+        ${group('활동', `<div class="sw-cell link" data-act="card-open" data-key="${esc(k)}">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">캐릭터 카드</span><small>글·답글에 들어가는 배경 / 성격</small></span>${ic('chev', 'chev')}</div>`
+            + cell('plane', '#007aff', '알아서 올리기', t('auto'))
             + `<div class="sw-cell">${sq('cal', '#ff3b30')}<span class="sw-cl"><span class="sw-lt">하루 글 수</span></span><span class="sw-step"><span data-step="-0.5">−</span><b>${a.perDay ? `${a.perDay}개` : '안 올림'}</b><span data-step="0.5">+</span></span></div>`
             + (a.perDayRec != null && a.perDayRec !== a.perDay ? `<div class="sw-cell link sub" data-act="use-rec">성격대로 추천: 하루 ${a.perDayRec}개</div>` : '')
             + cell('people', '#30b0c7', '팔로워', f('followers', 'number', 'min="0"'))
             + `<label class="sw-cell top">${sq('house', '#34c759')}<span class="sw-cl">사는 곳<input class="sw-inline" placeholder="예: Seattle, USA" data-acc="${esc(k)}" data-field="home" value="${esc(a.home || '')}"></span></label>`
-            + `<div class="sw-cell link" data-redo="${esc(k)}">${sq('spark', '#af52de')}<span class="sw-cl accent">시트·로어북 보고 다시 정하기</span>${busyR ? '<span class="sw-spin"></span>' : ''}</div>`,
-            '다시 정하기는 글 수·팔로워·사는 곳·답글 성향을 한 번에 다시 추천해요.')}
-        ${group('', `<div class="sw-cell link" data-act="reply-open">${sq('bubbles', '#5856d6')}<span class="sw-cl"><span class="sw-lt">답글 성향</span></span><span class="sw-val">아는 ${a.replyKnown ?? 30}% · 모르는 ${a.replyStranger ?? 5}%</span>${ic('chev', 'chev' + (view.replyOpen ? ' open' : ''))}</div>`
+            + `<div class="sw-cell link" data-act="reply-open">${sq('bubbles', '#5856d6')}<span class="sw-cl"><span class="sw-lt">답글 성향</span></span><span class="sw-val">아는 ${a.replyKnown ?? 30}% · 모르는 ${a.replyStranger ?? 5}%</span>${ic('chev', 'chev' + (view.replyOpen ? ' open' : ''))}</div>`
             + (view.replyOpen ? `<div class="sw-cell col"><span>아는 사람 글에 답글 <b>${a.replyKnown ?? 30}%</b></span><input type="range" min="0" max="100" step="5" data-acc="${esc(k)}" data-field="replyKnown" value="${a.replyKnown ?? 30}"></div>
                 <div class="sw-cell col"><span>모르는 사람 글에 답글 <b>${a.replyStranger ?? 5}%</b></span><input type="range" min="0" max="30" step="1" data-acc="${esc(k)}" data-field="replyStranger" value="${a.replyStranger ?? 5}"></div>
-                ${a.why ? `<div class="sw-cell col why">${esc(a.why)}</div>` : ''}` : ''))}
+                ${a.why ? `<div class="sw-cell col why">${esc(a.why)}</div>` : ''}` : '')
+            + `<div class="sw-cell link" data-redo="${esc(k)}">${sq('spark', '#af52de')}<span class="sw-cl accent">시트·로어북 보고 다시 정하기</span>${busyR ? '<span class="sw-spin"></span>' : ''}</div>`,
+            '다시 정하기는 글 수·팔로워·사는 곳·답글 성향을 한 번에 다시 추천해요.')}
         ${personaGroup(k, a)}
         ${group('언어', cell('globe', '#30b0c7', '글 언어', `<select data-acc="${esc(k)}" data-field="lang">${Object.entries(LANGS).map(([v, tx]) => opt(v, tx, a.lang || '')).join('')}</select>`), '한국어로 쓰면 번역이 안 떠요.')}
         </div>`;
@@ -1800,12 +1986,17 @@ function bottomBar() {
         <span class="sw-tab${t === 'home' ? ' on' : ''}" data-act="home">${ic('home', t === 'home' ? 'filled' : '')}</span>
         <span class="sw-tab${t === 'find' ? ' on' : ''}" data-go="find">${ic('search')}</span>
         <span class="sw-tab${t === 'profile' && top_().key === 'me' ? ' on' : ''}" data-profile="me">${ic('me')}</span>
-        <span class="sw-tab${['settings', 'prompt', 'inject'].includes(t) ? ' on' : ''}" data-go="settings">${ic('gear')}</span>
+        <span class="sw-tab${['settings', 'prompt', 'inject', 'debug'].includes(t) ? ' on' : ''}" data-go="settings">${ic('gear')}</span>
     </div>`;
 }
 
+// 글 쓰는 중(입력칸에 포커스)에는 뒤에서 오는 화면 갱신을 미룸 → 키보드·커서·한글 조합이 안 튐. 입력칸에서 나오면 한 번에 그림
+let lastUserAt = 0, renderLater = false;
+const typingNow = () => { const f = document.activeElement; return !!(panel && f && panel.contains(f) && f.matches('textarea, input:not([type=checkbox]):not([type=range]):not([type=file])')); };
 function render(resetScroll = false, toY = null) {
     if (!panel || panel.hidden) return;
+    if (typingNow() && Date.now() - lastUserAt > 600 && !resetScroll && toY == null) { renderLater = true; return; }
+    renderLater = false;
     const sc0 = panel.querySelector('.sw-page .sw-scroll');
     const keepScroll = toY != null ? toY : resetScroll ? 0 : sc0?.scrollTop || 0;
     let anchor = null;   // 화면 맨 위에 걸친 글: 다시 그린 뒤 같은 자리에
@@ -1816,10 +2007,11 @@ function render(resetScroll = false, toY = null) {
     const keep = {};
     for (const id of ['sw-new', 'sw-reply', 'sw-q', 'sw-prompt']) { const el = panel.querySelector('#' + id); if (el) keep[id] = [el.value, document.activeElement === el]; }
     const pg = top_();
-    const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : pg.t === 'inject' ? injectPage() : homePage();
+    const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : pg.t === 'sheet' ? sheetPage(pg.key) : pg.t === 'inject' ? injectPage() : pg.t === 'debug' ? debugPage() : homePage();
     const zoom = view.zoom ? `<div class="sw-zoom" data-act="zoom-close"><img src="${esc(view.zoom[0])}" ${view.zoom[1] ? `onerror="this.onerror=null;this.src='${esc(view.zoom[1])}'"` : ''}><span class="sw-btn" data-act="zoom-close">${ic('x')}</span></div>` : '';
     panel.innerHTML = `<div class="sw-page">${body}</div>${bottomBar()}${sheetHtml()}${zoom}<div class="sw-saving" role="status" hidden>저장 중…</div>`;
     updateWriteState();
+    fitViewport();
     for (const [id, [v, f]] of Object.entries(keep)) { const el = panel.querySelector('#' + id); if (el) { el.value = v; if (f) { el.focus(); el.setSelectionRange(v.length, v.length); } } }
     const ta = panel.querySelector('#sw-reply');
     if (ta && ta.value) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 160) + 'px'; }
@@ -1840,11 +2032,12 @@ function render(resetScroll = false, toY = null) {
 }
 
 async function onClick(e) {
+    lastUserAt = Date.now();
     const t = e.target.closest('[data-act],[data-go],[data-open],[data-profile],[data-like],[data-rt],[data-reply],[data-del],[data-follow],[data-now],[data-redo],[data-handles],[data-handle],[data-step],[data-back],[data-replyto],[data-edit],[data-save],[data-share],[data-zoom],[data-tab]');
     if (!t || t.disabled) return;
     const d = t.dataset;
     if (blockedDuringSave(d)) { e.preventDefault(); return; }
-    if (d.back) return back();
+    if (d.back) { if (view.cutEdit && top_().t === 'sheet') { view.cutEdit = null; view.cutSel = null; return render(true); } return back(); }
     if (d.go) { if (top_().t !== d.go) go({ t: d.go, key: d.key }); return; }
     if (d.replyto !== undefined) { view.replyTo = d.replyto || null; render(); panel.querySelector('#sw-reply')?.focus(); return; }
     if (d.tab) { if (top_().tab !== d.tab) { top_().tab = d.tab; top_().limit = PAGE; render(); } return; }
@@ -1863,7 +2056,7 @@ async function onClick(e) {
     if (d.reply) {
         const p = db.posts.find((x) => x.id === d.reply);
         if (top_().t !== 'thread') go({ t: 'thread', id: p?.rootId || d.reply });
-        view.replyTo = threadPosts(top_().id).at(-1)?.id === d.reply ? null : d.reply;
+        view.replyTo = d.reply;   // 직접 고른 대상은 맨 아래 글이어도 기억 (보내기 전에 지워지면 다른 글에 달지 않게)
         render(); panel.querySelector('#sw-reply')?.focus(); return;
     }
     if (d.edit) { view.sheet = { t: 'edit', key: d.edit }; view.ideas = []; view.replyOpen = false; view.meDraft = null; return render(); }
@@ -1910,6 +2103,32 @@ async function onClick(e) {
             return location.reload();
         case 'translate-again': return retryTranslation(d.id);
         case 'close': return closePanel();
+        case 'card-open': view.sheet = null; view.cutEdit = null; return go({ t: 'sheet', key: d.key });
+        case 'dbg-open': view.dbgOpen = view.dbgOpen === Number(d.i) ? null : Number(d.i); return render();
+        case 'dbg-copy': case 'dbg-copyall': {
+            const fmt = (e) => [`[Switter 오류] ${new Date(e.at).toLocaleString()} · ${e.kind} · ${e.profile} · 최대 ${e.max}토큰 · ${(e.ms / 1000).toFixed(1)}초`, `에러:\n${e.err}`, `시스템 (${e.system.length}자):\n${e.system}`, `내용 (${e.user.length}자):\n${e.user}`].join('\n\n');
+            const list = d.act === 'dbg-copy' ? [debugLog[Number(d.i)]].filter(Boolean) : debugLog;
+            if (!list.length) return;
+            return copyText(list.map(fmt).join('\n\n==========\n\n'));
+        }
+        case 'dbg-clear': debugLog.length = 0; view.dbgOpen = null; return render();
+        case 'cut-edit': view.cutEdit = d.key; view.cutSel = null; return render(true);
+        case 'cut-done': view.cutEdit = null; view.cutSel = null; return render(true);
+        case 'cut-pick': view.cutSel = view.cutSel === Number(d.i) ? null : Number(d.i); return render();
+        case 'cut-set': case 'cut-reset': {
+            const k = view.cutEdit, a = db.accounts[k], ch = charByKey(k);
+            if (!a || !ch) return;
+            if (d.act === 'cut-reset') { if (!confirm('직접 고친 표시를 모두 지우고 자동으로 되돌릴까요?')) return; delete a.cuts; }
+            else {
+                const tr = []; splitCard({ description: ch.description || '' }, true, a.cuts, tr);
+                const row = tr[Number(d.i)], at = cutKey(row?.l), n = row?.occ ?? 0;
+                if (!at) return;
+                a.cuts = (a.cuts || []).filter((c) => !(c.at === at && (c.n == null || c.n === n)));   // 같은 줄이 여러 번 나와도 누른 그 줄만
+                if (d.to) a.cuts.push({ at, n, to: d.to });
+                if (!a.cuts.length) delete a.cuts;
+            }
+            view.cutSel = null; saveDb(); return render();
+        }
         case 'home': return home();
         case 'pick': view.sheet = { t: 'pick' }; return render();
         case 'compose': view.sheet = { t: 'compose' }; render(); panel.querySelector('#sw-new')?.focus(); return;
@@ -1960,7 +2179,8 @@ async function onClick(e) {
             const v = box.value.trim();
             if (!v) return;
             const tid = top_().id;
-            const target = view.replyTo && db.posts.some((x) => x.id === view.replyTo) ? view.replyTo : threadPosts(tid).at(-1)?.id || tid;
+            if (view.replyTo && !db.posts.some((x) => x.id === view.replyTo)) { toast('답글을 달 글이 지워졌어요. 쓴 내용은 그대로 있어요'); view.replyTo = null; return render(); }   // 고른 글이 사라졌으면 다른 글에 몰래 달지 않음
+            const target = view.replyTo || threadPosts(tid).at(-1)?.id || tid;
             if (!db.posts.some((x) => x.id === target)) { toast('답글을 달 글이 지워졌어요'); return; }   // 보낼 수 없으면 쓴 내용은 그대로
             box.value = ''; box.style.height = 'auto';
             delete view.drafts[tid];
@@ -2004,9 +2224,9 @@ async function onClick(e) {
 }
 
 function onChange(e) {
+    lastUserAt = Date.now();
     const el = e.target;
     if (!panel || !panel.contains(el)) return;
-    if (writing) return;
     if (el.dataset.inj !== undefined) {
         const list = [...(settings().inject || [])], i = Number(el.dataset.inj), f = el.dataset.f;
         if (!list[i]) return;
@@ -2039,10 +2259,17 @@ function onChange(e) {
         if (el.type === 'range' || el.tagName === 'SELECT') render();
     }
 }
+function refreshResults() {
+    const old = panel?.querySelector('.sw-page .sw-scroll');
+    if (!old || top_().t !== 'find') return render();
+    const tmp = document.createElement('div');
+    tmp.innerHTML = findPage();
+    const next = tmp.querySelector('.sw-scroll');
+    if (next) old.replaceWith(next); else render();
+}
 function onInput(e) {
     if (!panel || !panel.contains(e.target)) return;
-    if (writing && e.target.id !== 'sw-q') return;
-    if (e.target.id === 'sw-q') { view.q = e.target.value; render(); }
+    if (e.target.id === 'sw-q') { view.q = e.target.value; refreshResults(); }   // 검색창은 그대로 두고 결과만 바꿈 (한글 조합·커서 유지)
     if (e.target.type === 'range') { const b = e.target.previousElementSibling?.querySelector('b'); if (b) b.textContent = `${e.target.value}%`; }
     if (e.target.id === 'sw-reply' || e.target.id === 'sw-new') { e.target.style.height = 'auto'; e.target.style.height = Math.min(e.target.scrollHeight, 160) + 'px'; }
     if (e.target.id === 'sw-reply' && top_().t === 'thread') view.drafts[top_().id] = e.target.value;   // 스레드마다 쓰던 답글 기억
@@ -2133,8 +2360,26 @@ function restoreProfile() {
     console.info('[Switter] 다른 탭이 덮어쓴 연결 프로필을 되살렸어요');
 }
 
+// 모바일 키보드: 실제로 보이는 화면(visualViewport)에 패널을 맞춤 → 입력창이 키보드 바로 위에 붙고, 키보드가 열리면 아래 탭바는 숨김
+function fitViewport() {
+    const vv = window.visualViewport;
+    if (!panel || !vv) return;
+    if (!matchMedia('(max-width: 600px)').matches) { panel.style.removeProperty('height'); panel.style.removeProperty('top'); panel.classList.remove('sw-kb'); return; }
+    panel.style.height = `${Math.round(vv.height)}px`;
+    panel.style.top = `${Math.round(vv.offsetTop)}px`;
+    const kb = window.innerHeight - vv.height > 120 && !!panel.querySelector('input:focus, textarea:focus');
+    if (kb !== panel.classList.contains('sw-kb')) {
+        panel.classList.toggle('sw-kb', kb);
+        const f = document.activeElement;   // 입력창이 가려지지 않게
+        if (kb && f && panel.contains(f)) requestAnimationFrame(() => f.scrollIntoView?.({ block: 'nearest' }));
+    }
+}
 (async function init() {
     settings();
+    window.visualViewport?.addEventListener('resize', fitViewport);
+    window.visualViewport?.addEventListener('scroll', fitViewport);
+    document.addEventListener('focusin', () => setTimeout(fitViewport, 50));
+    document.addEventListener('focusout', () => setTimeout(() => { fitViewport(); if (renderLater && !typingNow()) render(); }, 50));
     loadDb();
     addMenu();
     document.addEventListener('change', onChange);

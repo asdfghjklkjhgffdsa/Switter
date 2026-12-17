@@ -52,6 +52,10 @@
 #switter-panel[hidden] { display: none; }
 @media (max-width: 600px) {
     #switter-panel { border-radius: 0; width: 100vw; height: 100dvh; top: 0; left: 0; }
+    /* 아이폰은 16px보다 작은 입력창을 누르면 화면을 확대함 */
+    #switter-panel input:not([type=checkbox]):not([type=range]), #switter-panel textarea, #switter-panel select { font-size: max(16px, 1em) !important; }
+    /* 키보드가 열리면 아래 탭바를 숨겨 입력창이 키보드 바로 위에 */
+    #switter-panel.sw-kb .sw-tabbar { display: none; }
 }
 #switter-panel * { box-sizing: border-box; }
 #switter-panel b { font-weight: 700; }
@@ -410,3 +414,18 @@
 }
 #switter-panel .sw-saving[hidden] { display: none !important; }
 #switter-panel [data-sw-lock] { opacity: .58; cursor: wait; }
+
+/* 카드 나누기 보기 */
+.sw-lines { padding: 6px 0; }
+.sw-ln { white-space: pre-wrap; word-break: break-word; font-size: calc(12px * var(--fs, 1)); line-height: 1.45; padding: 2px 10px; border-left: 3px solid transparent; cursor: pointer; }
+.sw-ln.p { border-left-color: #af52de; background: rgba(175, 82, 222, .06); }
+.sw-ln.b { border-left-color: #34c759; }
+.sw-ln.h { font-weight: 600; }
+.sw-ln.gap { height: 8px; cursor: default; }
+.sw-ln.sel { outline: 2px solid #007aff; outline-offset: -2px; }
+.sw-cuttag { display: inline-block; font-size: 10px; font-weight: 600; padding: 0 5px; margin-right: 5px; border-radius: 6px; background: #007aff; color: #fff; vertical-align: 1px; }
+.sw-cuttag.auto { background: var(--line, #ddd); color: var(--sub, #888); }
+.sw-cutbar { display: flex; gap: 6px; padding: 6px 10px 8px; flex-wrap: wrap; }
+.sw-cutbar span { font-size: 12px; padding: 4px 10px; border-radius: 12px; background: #007aff; color: #fff; cursor: pointer; }
+.sw-cutbar span[data-to=""] { background: #8e8e93; }
+.sw-cardtxt { white-space: pre-wrap; word-break: break-word; font-size: calc(12px * var(--fs, 1)); line-height: 1.45; max-height: 340px; overflow-y: auto; user-select: text; }

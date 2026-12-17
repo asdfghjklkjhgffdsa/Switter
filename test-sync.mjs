@@ -163,8 +163,8 @@ try {
     editing.saveDb();
     const upload = editing.writeDb();
     await writingNow;
-    assert(field.readOnly && select.disabled);
-    for (const d of [{ like: 'old' }, { del: 'old' }, { act: 'post' }, { act: 'reply' }, { act: 'save-me' }]) assert(editing.blockedDuringSave(d));
+    assert(!field.readOnly && !select.disabled);   // 백그라운드 저장: 저장 중에도 입력·조작을 막지 않음
+    for (const d of [{ like: 'old' }, { del: 'old' }, { act: 'post' }, { act: 'reply' }, { act: 'save-me' }]) assert(!editing.blockedDuringSave(d));
     for (const d of [{ act: 'close' }, { open: 'old' }, { back: 1 }]) assert(!editing.blockedDuringSave(d));
     // A background task can still finish while the UI is locked.
     editing.get().posts[0].liked = false;
@@ -175,7 +175,7 @@ try {
     assert.equal((await b.load()).posts[0].liked, false);
     assert.equal(editing.dirty(), false);
     assert(!field.readOnly && !select.disabled && !editing.blockedDuringSave({ act: 'post' }));
-    console.log('PASS: UI lock, navigation, success/error unlock and asynchronous changes');
+    console.log('PASS: background save (no UI lock), navigation and changes made during a save');
     const model = client(new Map(), true, transport('other'));
     assert(await model.loadDb(true));
     const calls = [];
@@ -246,7 +246,7 @@ try {
         throw Error('stop before posting');
     };
     await assert.rejects(model.draft('A'), /stop before posting/);
-    assert.match(prompts[2][0].content, /separate person from any main-story persona/);
+    assert.match(prompts[2][1].content, /\[Before you write\][\s\S]*separate person from any main-story persona/);   // 규칙은 맨 아래 최종 확인으로 옮김
     assert.match(prompts[2][1].content, /@social .*user's SNS account/);
     console.log('PASS: independent SNS identity, distinct and shared personas, one reply request');
 } finally {

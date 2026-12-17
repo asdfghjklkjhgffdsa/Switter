@@ -47,7 +47,11 @@ export function merge(base, here, there) {
     }
     for (const id of before.keys()) rows.delete(id);
     // A delayed reply cannot bring back a removed thread.
-    for (const [id, p] of rows) if (p.rootId && !rows.has(p.rootId)) rows.delete(id);
+    // A delayed reply cannot bring back a removed thread or a removed parent reply (repeat for chains).
+    for (let gone = true; gone;) {
+        gone = false;
+        for (const [id, p] of rows) if ((p.rootId && !rows.has(p.rootId)) || (p.parentId && !rows.has(p.parentId))) { rows.delete(id); gone = true; }
+    }
     return { ...merged, posts: [...rows.values()] };
 }
 
