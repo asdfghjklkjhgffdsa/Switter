@@ -253,7 +253,7 @@
 
 /* 프로필 (트위터 레이아웃: 왼쪽 프사 · 오른쪽 끝 한 줄 버튼 · 텍스트 좌측 정렬) */
 .sw-prof { padding: 12px 16px 12px; text-align: left; }
-.sw-prow { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; }
+.sw-prow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .sw-pbtns { display: flex; align-items: center; gap: 7px; flex-wrap: nowrap; flex: none; }
 .sw-pbtns .sw-pill.sm { height: 34px; padding: 0 14px; font-size: calc(13.5px * var(--fs, 1)); font-weight: 700; }
 .sw-cbtn {

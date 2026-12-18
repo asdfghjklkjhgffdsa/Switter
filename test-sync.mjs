@@ -406,6 +406,7 @@ try {
     assert.match(cssSource, /\.sw-post\.sw-rp\.up::before\s*\{[^}]*height:\s*5px;/);
     assert.match(cssSource, /\.sw-ctx-like\s*\{[^}]*opacity:\s*\.85;/);
     assert.match(cssSource, /\.sw-likedby\s*\{[^}]*opacity:\s*\.85;/);
+    assert.match(cssSource, /\.sw-prow\s*\{[^}]*align-items:\s*center;/);
     assert.match(cssSource, /\.sw-vbadge/);
     assert.doesNotMatch(cssSource, /\.sw-pbadge|\.sw-reply-av/);
     assert.doesNotMatch(source, /sw-reply-av|\}, 30000\)/);
