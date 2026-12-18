@@ -20,9 +20,17 @@ function fields(base, here, there) {
     const result = { ...there };
     for (const k of new Set([...Object.keys(base), ...Object.keys(here)])) {
         if (same(here[k], base[k]) || ['__proto__', 'prototype', 'constructor'].includes(k)) continue;
-        if (!(k in here)) delete result[k];
+        if ((k === 'likedBy' || k === 'savedBy') && (Array.isArray(here[k]) || !(k in here))) {
+            const bSet = new Set(Array.isArray(base[k]) ? base[k] : []);
+            const hArr = Array.isArray(here[k]) ? here[k] : [];
+            const hSet = new Set(hArr);
+            const tArr = Array.isArray(there[k]) ? there[k] : [];
+            const added = hArr.filter(x => !bSet.has(x));
+            const removed = new Set([...bSet].filter(x => !hSet.has(x)));
+            result[k] = [...new Set([...tArr.filter(x => !removed.has(x)), ...added])];
+        }
+        else if (!(k in here)) delete result[k];
         else if (record(here[k]) && record(there[k]) && record(base[k])) result[k] = fields(base[k], here[k], there[k]);
-        else if (k === 'likedBy' && Array.isArray(here[k])) result[k] = [...new Set([...(there[k] || []), ...here[k]])];
         else if (k in base && !(k in there) && record(here[k])) continue;
         else result[k] = here[k];
     }
