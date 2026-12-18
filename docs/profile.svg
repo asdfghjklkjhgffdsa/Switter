@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="230" viewBox="0 0 640 230" font-family="Apple SD Gothic Neo, Malgun Gothic, sans-serif">
+<rect width="640" height="230" rx="22" fill="#f6f6ff"/>
+<g transform="translate(24 22)">
+<rect width="46" height="46" rx="15" fill="#545ccc" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#545ccc" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">글 요청</text>
+<text x="195" y="30" font-size="20" fill="#434565">AI에게 지금 한 편을 부탁해요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 80H614"/>
+<g transform="translate(24 92)">
+<rect width="46" height="46" rx="15" fill="#b34782" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#b34782" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><circle cx="9" cy="9" r="3"/><circle cx="16.5" cy="10" r="2.4"/><path d="M3.5 19c.6-3 2.8-4.6 5.5-4.6s4.9 1.6 5.5 4.6M14.5 15c2.6-.4 5 .9 5.8 4"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">관계</text>
+<text x="195" y="30" font-size="20" fill="#434565">서로를 어떻게 보는지 정해요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 150H614"/>
+<g transform="translate(24 162)">
+<rect width="46" height="46" rx="15" fill="#536687" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#536687" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">계정 설정</text>
+<text x="195" y="30" font-size="20" fill="#434565">글 언어와 활동 시간을 정해요.</text>
+</g>
+</svg>

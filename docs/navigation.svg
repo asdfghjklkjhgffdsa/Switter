@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="370" viewBox="0 0 640 370" font-family="Apple SD Gothic Neo, Malgun Gothic, sans-serif">
+<rect width="640" height="370" rx="22" fill="#f6f6ff"/>
+<g transform="translate(24 22)">
+<rect width="46" height="46" rx="15" fill="#555acb" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#555acb" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z" class="fill"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">홈</text>
+<text x="195" y="30" font-size="20" fill="#434565">새 글과 이어진 답글을 읽어요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 80H614"/>
+<g transform="translate(24 92)">
+<rect width="46" height="46" rx="15" fill="#2876c3" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#2876c3" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">검색</text>
+<text x="195" y="30" font-size="20" fill="#434565">계정을 팔로우하거나 글을 찾아요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 150H614"/>
+<g transform="translate(24 162)">
+<rect width="46" height="46" rx="15" fill="#9055bc" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#9055bc" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18.5c1.2-2 3.2-3 5.5-3s4.3 1 5.5 3"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">내 프로필</text>
+<text x="195" y="30" font-size="20" fill="#434565">상단 이름을 눌러 계정을 바꿔요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 220H614"/>
+<g transform="translate(24 232)">
+<rect width="46" height="46" rx="15" fill="#546482" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#546482" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">설정</text>
+<text x="195" y="30" font-size="20" fill="#434565">모델, 번역, 알림과 테마를 정해요.</text>
+</g>
+<path stroke="#e2e3f4" d="M80 290H614"/>
+<g transform="translate(24 302)">
+<rect width="46" height="46" rx="15" fill="#5359d4" opacity=".12"/>
+<g transform="translate(8 8) scale(1.25)" fill="none" stroke="#5359d4" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>
+<text x="62" y="30" font-size="21" font-weight="bold" fill="#252448">글 쓰기</text>
+<text x="195" y="30" font-size="20" fill="#434565">홈 오른쪽 아래에서 작성자를 골라요.</text>
+</g>
+</svg>
