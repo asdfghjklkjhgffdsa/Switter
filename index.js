@@ -2155,11 +2155,11 @@ function profilePage(key) {
     const pbtns = key === 'me'
         ? `<button type="button" class="sw-cbtn" data-go="rels" data-key="me" title="관계">${ic('people')}</button><button type="button" class="sw-pill sm" data-edit="me">프로필 수정</button>`
         : isActive && isP
-            ? `<button type="button" class="sw-cbtn" data-go="rels" data-key="${esc(key)}" title="관계">${ic('people')}</button>${ent && a ? `<button type="button" class="sw-cbtn${drafting_ ? ' busy' : ''}" data-now="${esc(key)}" title="${drafting_ ? '받기 취소' : '자동 쓰기'}">${drafting_ ? '<span class="sw-spin"></span>' : ic('pen')}</button>` : ''}<button type="button" class="sw-pill sm" data-edit="${esc(key)}">계정 설정</button>`
+            ? `${ent && a ? `<button type="button" class="sw-cbtn${drafting_ ? ' busy' : ''}" data-now="${esc(key)}" title="${drafting_ ? '받기 취소' : '자동 쓰기'}">${drafting_ ? '<span class="sw-spin"></span>' : ic('pen')}</button>` : ''}<button type="button" class="sw-cbtn" data-go="rels" data-key="${esc(key)}" title="관계">${ic('people')}</button><button type="button" class="sw-pill sm" data-edit="${esc(key)}">계정 설정</button>`
             : !ent && a
                 ? `<button type="button" class="sw-pill sm" data-follow="${esc(key)}">팔로우 끊기</button>`
                 : ent
-                    ? `${a ? `<button type="button" class="sw-cbtn" data-edit="${esc(key)}" title="계정 설정">${ic('gear')}</button><button type="button" class="sw-cbtn" data-go="rels" data-key="${esc(key)}" title="관계">${ic('people')}</button><button type="button" class="sw-cbtn${drafting_ ? ' busy' : ''}" data-now="${esc(key)}" title="${drafting_ ? '받기 취소' : (isP ? '자동 쓰기' : '지금 글 받기')}">${drafting_ ? '<span class="sw-spin"></span>' : ic('pen')}</button>` : ''}<button type="button" class="sw-pill sm ${a ? '' : 'solid'}" data-follow="${esc(key)}" ${busy ? 'disabled' : ''}>${busy ? '<span class="sw-spin"></span>' : a ? '팔로잉' : '팔로우'}</button>`
+                    ? `${a ? `<button type="button" class="sw-cbtn${drafting_ ? ' busy' : ''}" data-now="${esc(key)}" title="${drafting_ ? '받기 취소' : (isP ? '자동 쓰기' : '지금 글 받기')}">${drafting_ ? '<span class="sw-spin"></span>' : ic('pen')}</button><button type="button" class="sw-cbtn" data-go="rels" data-key="${esc(key)}" title="관계">${ic('people')}</button><button type="button" class="sw-cbtn" data-edit="${esc(key)}" title="계정 설정">${ic('gear')}</button>` : ''}<button type="button" class="sw-pill sm ${a ? '' : 'solid'}" data-follow="${esc(key)}" ${busy ? 'disabled' : ''}>${busy ? '<span class="sw-spin"></span>' : a ? '팔로잉' : '팔로우'}</button>`
                     : '';
     const avBtn = key === 'me' || (isP && a)
         ? `<span data-act="av-menu" data-key="${esc(key)}" class="sw-avbtn">${av(key, 72, false)}</span>`

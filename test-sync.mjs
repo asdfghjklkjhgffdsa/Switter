@@ -461,6 +461,8 @@ try {
     assert.match(activeProf, /계정 설정/);
     assert.match(activeProf, /data-go="rels"/);
     assert.match(activeProf, /data-now="persona:p1"/);
+    assert(activeProf.indexOf('data-now="persona:p1"') < activeProf.indexOf('data-go="rels"'));
+    assert(activeProf.indexOf('data-go="rels"') < activeProf.indexOf('data-edit="persona:p1"'));
     assert.match(activeProf, /북마크/);
     assert.match(activeProf, /sw-vbadge/);
     assert.match(activeProf, /data-act="av-menu" data-key="persona:p1"/);
@@ -486,6 +488,9 @@ try {
     assert.match(charProf, /data-go="rels"/);
     assert.match(charProf, /data-now="A"/);
     assert.match(charProf, /팔로잉/);
+    assert(charProf.indexOf('data-now="A"') < charProf.indexOf('data-go="rels"'));
+    assert(charProf.indexOf('data-go="rels"') < charProf.indexOf('data-edit="A"'));
+    assert(charProf.indexOf('data-edit="A"') < charProf.indexOf('data-follow="A"'));
     assert.doesNotMatch(charProf, /data-act="switch-account"|sw-pills/);
     v12.setView({ sheet: { t: 'compose', by: 'persona:p1' } });
     const composeHtml = v12.sheetHtml();
