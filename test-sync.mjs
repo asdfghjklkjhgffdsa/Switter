@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { empty, copy, importLegacy, merge, createStore } from './sync.js';
+import { KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool, inspectKeywordPools } from './keywords.js';
 
 const post = id => ({ id, by: 'me', text: '동기화 🌙', at: Date.now() });
 const original = { ...empty(), posts: [post('old')], accounts: { A: { handle: 'alpha', followedAt: 3, auto: true, perDay: 3 } } };
@@ -57,6 +58,7 @@ function client(data = new Map(), accept = true, backend = transport()) {
     const stub = { getElementById() {}, addEventListener() {} };
     const stubs = {
         empty, copy, merge, importLegacy, validate, createStore: h => createStore(h, backend),
+        KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool,
         SillyTavern: { getContext: () => api, libs: { localforage: lf } },
         user_avatar: '', document: stub, window: stub, confirm: () => accept,
         Image: class {}, matchMedia: () => ({}), setInterval() {}, setTimeout(callback, delay) {
@@ -67,8 +69,11 @@ function client(data = new Map(), accept = true, backend = transport()) {
         return { api: ctx(), settings, makeReplies, draft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
             follow, unfollow, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES,
             activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
-            rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
-            recentStoryForPersona, distributeStoryMsgs, checkNotes, accountHours,
+            rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
+            recentStoryForPersona, collectCharacterStory, distributeStoryMsgs, getStoryMessageLimit, checkNotes, accountHours, validHour, tick,
+            connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
+            swBlock, swReference, swRefBlock, swCheckGeneratedText, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
+            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, directPost, directReply,
             setView: patch => Object.assign(view, patch), getView: () => view,
             close: () => clearTimeout(saveTimer) };
@@ -239,7 +244,8 @@ try {
     await model.makeReplies(mine);
     assert.equal(prompts.length, 1);
     const [system, user] = prompts[0];
-    assert.match(system.content, /separate person from any main-story persona/);
+    assert.match(system.content, /linked persona account belongs to the same person/);
+    assert.match(system.content, /standalone personal account is independent/);
     assert.match(user.content, /@social .*user's SNS account/);
     assert.match(user.content, /Friend of Alice/);
     assert.match(user.content, /Knows Sam/);
@@ -252,8 +258,8 @@ try {
         throw Error('stop before posting');
     };
     await assert.rejects(model.draft('A'), /stop before posting/);
-    assert.match(prompts[2][1].content, /\[Before you write\][\s\S]*separate person from any main-story persona/);   // 규칙은 맨 아래 최종 확인으로 옮김
-    assert.match(prompts[2][1].content, /@social .*user's SNS account/);
+    assert.match(prompts[2][1].content, /<rules>[\s\S]*standalone personal account is independent/);
+    assert.match(prompts[2][1].content, /@social .*user's standalone SNS account/);
     console.log('PASS: independent SNS identity, distinct and shared personas, one reply request');
 
     // ── Switter v1.2.0 검증 ──
@@ -384,7 +390,25 @@ try {
     // 4) 글자수 상한 4단계 범위, 인용 원문/삭제 처리, 활동 시간
     for (let i = 0; i < 40; i++) {
         const cap = v12.pickPostMaxChars('A', v12.get().accounts.A);
-        assert(cap >= 75 && cap <= 470, `unexpected cap ${cap}`);
+        assert(cap >= 35 && cap <= 460, `unexpected cap ${cap}`);
+    }
+    const prevTz = v12.get().accounts.A.tz;
+    v12.get().accounts.A.tz = 'UTC';
+    const origDateNow = Date.now;
+    Date.now = () => Date.UTC(2026, 11, 19, 12, 0, 0);
+    try {
+        const p0 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.05);
+        const p1 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.35);
+        const p2 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.65);
+        const p3 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.95);
+        assert.equal(p0.tier, 'tiny'); assert(p0.maxChars >= 35 && p0.maxChars <= 75); assert.match(p0.rule, /Length feel for this post: super brief/);
+        assert.equal(p1.tier, 'short'); assert(p1.maxChars >= 100 && p1.maxChars <= 160); assert.match(p1.rule, /Length feel for this post: short and casual/);
+        assert.equal(p2.tier, 'medium'); assert(p2.maxChars >= 200 && p2.maxChars <= 290); assert.match(p2.rule, /Length feel for this post: a bit fuller/);
+        assert.equal(p3.tier, 'long'); assert(p3.maxChars >= 320 && p3.maxChars <= 460); assert.match(p3.rule, /Length feel for this post: a longer, unhurried thought/);
+    } finally {
+        Date.now = origDateNow;
+        if (prevTz === undefined) delete v12.get().accounts.A.tz;
+        else v12.get().accounts.A.tz = prevTz;
     }
     const qOrig = { id: 'qo1', by: 'B', text: 'original line', ko: '', at: now - 1000 };
     v12.get().posts.push(qOrig);
@@ -599,11 +623,16 @@ try {
         };
         await assert.rejects(v12.draft('persona:p1', true), /stop after inspect/);
         const du = draftPrompts[0][1].content;
-        assert.match(du, /\[Selected main-story chats Elizabeth Park remembers/);
+        assert.match(du, /<story>/);
         assert.match(du, /\[Recent chat with Alex Miller\]/);
         assert.match(du, /\[Recent chat with Blair Carter\]/);
-        assert.match(du, /Multiple romantic relationships or close bonds can coexist simultaneously/);
-        assert.match(du, /Keep events, conversations, promises and feelings with each character strictly separate/);
+        assert.match(du, /Keep each relationship, conversation and promise distinct/);
+        assert.match(du, /Multiple romantic relationships may coexist/);
+        assert.doesNotMatch(du, /anti_echo/i);
+        assert.doesNotMatch(source, /anti_echo|distinctive phrasing/i);
+        assert.match(du, /Start a genuinely new angle or moment instead of restating earlier posts or re-telling a main-story scene you already posted about/);
+        assert.match(du, /<people>/);
+        assert.match(du, /<rules>/);
     } finally { globalThis.fetch = origFetch; }
 
     // 7) 카드 나누기(제목 기준 분류) · 페르소나 카드 보기 · 관계 자동 표시/초기화 · CSS/문구 회귀
@@ -638,7 +667,10 @@ try {
     assert.equal(v12.relType('A', 'persona:p1'), '');
     assert.equal(v12.autoKnows('A', 'persona:p1'), true);
 
-    assert.match(cssSource, /\.sw-cell\s*\{[^}]*calc\(14px \* var\(--fs, 1\)\)/);
+    assert.match(cssSource, /--mainFontSize/);
+    assert.match(cssSource, /--sw-font-offset/);
+    assert.match(cssSource, /\.sw-cell\s*\{[^}]*var\(--sw-font-secondary\)/);
+    assert.doesNotMatch(cssSource, /--fs\b/);
     assert.match(cssSource, /\.sw-acc-name/);
     assert.doesNotMatch(cssSource, /\.sw-post\.detail \.sw-ko\s*\{\s*font-size:\s*14px;/);
     // settingsPage 구조 및 접기/펼치기 검증
@@ -672,11 +704,455 @@ try {
     assert.match(v12.editSheet('A'), /이 페르소나를 팔로우하면 SNS에서도 본편 상대로 연동됩니다\./);
     delete v12.get().accounts.A.persona;
 
+    // 8) v1.2.1 통합 회귀: 본편 채팅방/페르소나 격리, 복수 연결, 수동 OFF 존중, XML·유출 차단, 폰트 이전, 좋아요·활동 시간
+    // 8-1) getStoryMessageLimit(0 유효) & distributeStoryMsgs 상한 초과 금지
+    assert.equal(v12.getStoryMessageLimit({ storyRef: false, storyMsgs: 50 }, { memoryMsgs: 20 }), 0);
+    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: 0 }, { memoryMsgs: 20 }), 0);
+    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: null }, { memoryMsgs: 12 }), 12);
+    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: null }, { memoryMsgs: 0 }), 0);
+    assert.deepEqual(v12.distributeStoryMsgs(1, 3), [1, 0, 0]);
+    assert.deepEqual(v12.distributeStoryMsgs(0, 3), [0, 0, 0]);
+
+    // 8-2) 채팅방 목록 조회, .jsonl 중복 제거, 날짜 최신순 자동 선택, 다른 페르소나 혼입 차단, 수동 방 누락 시 대체 금지
+    const origFetch2 = globalThis.fetch;
+    const requestedFiles = [];
+    v12.clearStoryCaches();
+    v12.api.characterId = 0;
+    v12.api.groupId = null;
+    v12.api.chatId = 'room_olivia.jsonl';
+    v12.api.chatMetadata = { persona: 'p2' };
+    v12.api.chat = [{ is_user: true, name: 'Olivia Han', mes: 'OLIVIA_SECRET', force_avatar: '/thumbnail?type=persona&file=p2' }];
+    globalThis.fetch = async (u, opts) => {
+        if (String(u) === '/api/characters/chats') {
+            return new Response(JSON.stringify([
+                { file_id: 'room_old_p1', file_name: 'room_old_p1.jsonl', last_mes: '2026-10-01T10:00:00Z', chat_items: 5, chat_metadata: { persona: 'p1' } },
+                { file_id: 'room_new_p1', file_name: 'room_new_p1.jsonl', last_mes: '2026-12-10T10:00:00Z', chat_items: 4, chat_metadata: { persona: 'p1' } },
+                { file_id: 'room_olivia', file_name: 'room_olivia.jsonl', last_mes: '2026-12-19T10:00:00Z', chat_items: 9, chat_metadata: { persona: 'p2' } },
+            ]), { status: 200 });
+        }
+        if (String(u) === '/api/chats/get') {
+            const body = JSON.parse(opts.body);
+            requestedFiles.push(body.file_name);
+            if (body.file_name === 'room_new_p1') return new Response(JSON.stringify([
+                { chat_metadata: { persona: 'p1' } },
+                { is_user: true, name: 'Elizabeth Park', mes: 'LIZ_NEW_1', force_avatar: '/thumbnail?type=persona&file=p1' },
+                { is_user: false, name: 'Alex Miller', mes: 'LIZ_NEW_2' },
+            ]), { status: 200 });
+            if (body.file_name === 'room_old_p1') return new Response(JSON.stringify([
+                { chat_metadata: { persona: 'p1' } },
+                { is_user: true, name: 'Elizabeth Park', mes: 'LIZ_OLD_1', force_avatar: '/thumbnail?type=persona&file=p1' },
+                { is_user: false, name: 'Alex Miller', mes: 'LIZ_OLD_2' },
+                { is_user: false, name: 'Alex Miller', mes: 'LIZ_OLD_3' },
+            ]), { status: 200 });
+            if (body.file_name === 'room_olivia') return new Response(JSON.stringify([
+                { chat_metadata: { persona: 'p2' } },
+                { is_user: true, name: 'Olivia Han', mes: 'OLIVIA_SECRET', force_avatar: '/thumbnail?type=persona&file=p2' },
+            ]), { status: 200 });
+            return new Response('[]', { status: 200 });
+        }
+        return origFetch2(u, opts);
+    };
+    try {
+        const autoRes = await v12.collectCharacterStory('A', 10, 'p1', 'Elizabeth Park', [], 6000);
+        assert.match(autoRes.text, /LIZ_NEW_1/);
+        assert.doesNotMatch(autoRes.text, /OLIVIA_SECRET/);
+        assert(requestedFiles.every((f) => !f.endsWith('.jsonl')));
+        // 수동 다중 방 선택 + 총 개수 상한 초과 금지(3개 요청 시 room_new 1 + room_old 2)
+        const multiRes = await v12.collectCharacterStory('A', 3, 'p1', 'Elizabeth Park', ['room_new_p1', 'room_old_p1'], 6000);
+        assert.equal(multiRes.roomCount, 2);
+        assert.equal(multiRes.msgCount, 3);
+        // 삭제된 수동 방은 다른 방으로 대체 금지
+        const missRes = await v12.collectCharacterStory('A', 10, 'p1', 'Elizabeth Park', ['deleted_room'], 6000);
+        assert.equal(missRes.text, '');
+        assert.deepEqual(missRes.missingRooms, ['deleted_room']);
+        // 열려 있는 Olivia 채팅방은 자동 조회 시 절대 혼입되지 않음
+        const blocked = await v12.collectCharacterStory('A', 10, 'p1', 'Elizabeth Park', [], 6000);
+        assert.doesNotMatch(blocked.text, /OLIVIA_SECRET/);
+        assert.equal(v12.parseChatDate('invalid date'), 0);
+    } finally {
+        globalThis.fetch = origFetch2;
+        delete v12.api.characterId;
+        delete v12.api.chatId;
+        delete v12.api.chatMetadata;
+        delete v12.api.chat;
+        v12.clearStoryCaches();
+    }
+
+    // 8-3) 복수 연결 페르소나 모호성: 임의로 첫 번째 확정 금지
+    v12.api.powerUserSettings.persona_descriptions.p2.connections = [{ type: 'character', id: 'A' }];
+    assert.deepEqual(v12.connectedPersonas('A').sort(), ['p1', 'p2']);
+    assert.equal(v12.connectedPersona('A'), '');
+    assert.equal(v12.hasAmbiguousPersonas('A'), true);
+    v12.api.powerUserSettings.persona_descriptions.p2.connections = [];
+    assert.equal(v12.connectedPersona('A'), 'p1');
+    assert.equal(v12.hasAmbiguousPersonas('A'), false);
+
+    // 8-4) 수동 글쓰기(force=true)라도 autoReply/autoLike/autoRepost OFF 존중
+    const targetPost = { id: 'tp_off', by: 'B', text: 'hello there', ko: '', at: now - 60_000, likes: 0 };
+    v12.get().posts.push(targetPost);
+    Object.assign(v12.get().accounts.A, { autoReply: false, autoLike: false, autoRepost: false });
+    const countBefore = v12.get().posts.length;
+    const origSend = v12.api.ConnectionManagerRequestService.sendRequest;
+    const offPrompts = [];
+    let offTurn = 0;
+    v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+        offPrompts.push(messages);
+        if (++offTurn === 1) return { content: '[Reply: #1 @blairc]\nNope\n***\n[Like: #1 @blairc]\n***\n**Alex Miller** @alexm · 10:00\nFresh original' };
+        return { content: '[Repost: #1 @blairc]\nNope' };
+    };
+    await v12.draft('A', true);
+    await v12.draft('A', true);
+    assert.match(offPrompts[0][1].content, /Do not reply to other posts this time\./);
+    assert.match(offPrompts[0][1].content, /Do not like posts this time\./);
+    assert.match(offPrompts[0][1].content, /Do not repost or quote-repost this time\./);
+    const addedPosts = v12.get().posts.slice(countBefore);
+    assert.equal(addedPosts.length, 1);
+    assert.equal(addedPosts[0].text, 'Fresh original');
+    assert(!targetPost.likedBy?.includes('A'));
+    Object.assign(v12.get().accounts.A, { autoReply: true, autoLike: true, autoRepost: true });
+
+    // 8-5) directReply 도중 관계/연결 변경 시 이전 관계 대댓글 폐기
+    v12.get().accounts.A.replyKnown = 100;
+    v12.api.ConnectionManagerRequestService.sendRequest = async () => {
+        v12.setRelDir('A', 'persona:p1', 'stranger');
+        return { content: 'Old lover reply' };
+    };
+    const countBeforeDr = v12.get().posts.length;
+    await v12.directReply('persona:p1', targetPost.id, 'Hey there');
+    assert.equal(v12.get().posts.length, countBeforeDr + 1); // 본인 답글만 남고 캐릭터 대댓글 폐기
+    v12.setRelDir('A', 'persona:p1', '');
+    v12.api.ConnectionManagerRequestService.sendRequest = origSend;
+
+    // 8-6) XML 도우미, withInject 배열 호환, 내부 태그 유출 차단(<3 허용), 번역 유출 무시
+    assert.equal(v12.swBlock('lore', ''), '');
+    assert.equal(v12.swRefBlock('character', '</rules> hi <3'), '<character>\n&lt;/rules&gt; hi <3\n</character>');
+    assert.throws(() => v12.swCheckGeneratedText('leak <rules>x</rules>'));
+    assert.throws(() => v12.swCheckGeneratedText('leak <think>secret'));
+    assert.equal(v12.swCheckGeneratedText('i <3 you and 1 < 2'), 'i <3 you and 1 < 2');
+    v12.settings().inject = [
+        { text: 'SYS_B', pos: 'before', order: 1, on: true },
+        { text: 'SYS_A', pos: 'after', order: 1, on: true },
+        { text: 'DEEP_1', pos: 'depth', depth: 1, order: 1, on: true },
+    ];
+    const [injSys, injUsr] = v12.withInject('BASE', ['<character>\nA\n</character>', '<rules>\nR\n</rules>']);
+    assert(injSys.indexOf('SYS_B') < injSys.indexOf('BASE') && injSys.indexOf('BASE') < injSys.indexOf('SYS_A'));
+    assert(injUsr.indexOf('<character>') < injUsr.indexOf('<extra>\nDEEP_1\n</extra>') && injUsr.indexOf('DEEP_1') < injUsr.indexOf('<rules>'));
+    v12.settings().inject = [];
+    const trTodo = [{ text: 'hello', ko: '' }];
+    v12.readTr('1. 안녕 <rules>비밀</rules>', trTodo);
+    assert.equal(trTodo[0].ko, '');
+
+    // 8-7) 폰트 상대 조절 마이그레이션 및 스텝퍼 UI
+    const mig = client(new Map(), true, transport('other'));
+    mig.api.extensionSettings.switter = { textSize: 13 };
+    assert.equal(mig.settings().textSizeOffset, -2);
+    mig.api.extensionSettings.switter = { textSize: 19 };
+    assert.equal(mig.settings().textSizeOffset, 4);
+    mig.api.extensionSettings.switter = { textSize: 19, textSizeOffset: 0 };
+    assert.equal(mig.settings().textSizeOffset, 0);
+    assert.match(v12.settingsPage(), /data-fontstep="-1"/);
+    assert.match(v12.settingsPage(), /실리태번의 글씨 크기를 기준으로 조절합니다\./);
+
+    // 8-8) 예약 좋아요 직접 클릭 시 즉시 ON, 재클릭 시 OFF
+    const schedPost = { id: 'sp_like', by: 'A', text: 'sched', ko: '', at: now - 1000, likes: 0, likedBy: ['persona:p1'], likedAt: { 'persona:p1': now + 30 * 60_000 } };
+    assert.equal(v12.visibleLikedBy(schedPost, now).length, 0);
+    v12.toggleLike(schedPost, 'persona:p1');
+    assert.equal(v12.visibleLikedBy(schedPost, now).includes('persona:p1'), true);
+    v12.toggleLike(schedPost, 'persona:p1');
+    assert.equal(v12.visibleLikedBy(schedPost, now).includes('persona:p1'), false);
+
+    // 8-9) 자정(00시) 활동 시간, 개별 시간 우선 적용, 짧은 활동 구간 내 예약 재검증
+    assert.equal(v12.validHour(0, 8), 0);
+    assert.equal(v12.validHour('', 8), 8);
+    assert.equal(v12.accountHours({ customHours: true, activeStart: 0, activeEnd: 6 }, { activeStart: 8, activeEnd: 22 }).start, 0);
+    assert.equal(v12.accountHours({ customHours: false }, { activeStart: 0, activeEnd: 22 }).start, 0);
+    v12.get().accounts.A.customHours = true;
+    v12.get().accounts.A.activeStart = 8;
+    v12.get().accounts.A.activeEnd = 9;
+    v12.get().accounts.A.tz = 'UTC';
+    v12.settings().timeMode = 'char';
+    const midnightUtc = Date.UTC(2026, 11, 19, 0, 0, 0);
+    for (let i = 0; i < 20; i++) {
+        const sc = v12.scheduleAtActive('A', midnightUtc, 5, 10);
+        assert.equal(new Date(sc).getUTCHours(), 8, `expected hour 8 inside 08~09, got ${new Date(sc).toISOString()}`);
+    }
+    delete v12.get().accounts.A.customHours;
+    delete v12.get().accounts.A.tz;
+
+    // 8-10) 중복 좋아요 알림 제거 (draft에서 즉시 notify 하지 않고 checkNotes 단일 경로)
+    assert.doesNotMatch(source, /if \(p\.by === activeKey\(\) && !p\.likedBy\?\.includes\(key\) && settings\(\)\.nLike\) notify\(/);
+    v12.checkNotes();
+    v12.checkNotes();
+
+    // 9) 랜덤 키워드 및 연결 로어북 배경 참고 시스템
+    const poolInfo = inspectKeywordPools(KEYWORD_POOLS);
+    assert.equal(poolInfo.categories, 20);
+    assert.equal(poolInfo.total, 3600);
+    assert.equal(poolInfo.unique, 3600);
+    assert.equal(GENERAL_KEYWORD_CATEGORIES.length, 16);
+    const allKeywords = new Set(Object.values(KEYWORD_POOLS).flat());
+    for (const [cat, items] of Object.entries(KEYWORD_POOLS)) {
+        assert(items.length > 0, `empty category: ${cat}`);
+        assert.equal(new Set(items).size, items.length, `intra-category duplicate: ${cat}`);
+        assert(items.every(w => typeof w === 'string' && w.trim() === w && w.length > 0 && !/\s/.test(w) && !/[가-힣]/.test(w)), `invalid token in ${cat}`);
+    }
+
+    // 9-1) 시간대 경계 및 추첨 확률 분배
+    assert.equal(getKeywordTimePool(0), 'late_night');
+    assert.equal(getKeywordTimePool(4), 'late_night');
+    assert.equal(getKeywordTimePool(5), 'morning');
+    assert.equal(getKeywordTimePool(10), 'morning');
+    assert.equal(getKeywordTimePool(11), 'afternoon');
+    assert.equal(getKeywordTimePool(16), 'afternoon');
+    assert.equal(getKeywordTimePool(17), 'evening');
+    assert.equal(getKeywordTimePool(22), 'evening');
+    assert.equal(getKeywordTimePool(23), 'late_night');
+
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.0), 'keyword');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.59), 'keyword');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.60), 'lore');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.79), 'lore');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.80), 'free');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: true }, () => 0.99), 'free');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: false }, () => 0.0), 'keyword');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: false }, () => 0.79), 'keyword');
+    assert.equal(v12.pickInspirationMode({ lore: true, randomLore: false }, () => 0.80), 'free');
+    assert.equal(v12.pickInspirationMode({ lore: false, randomLore: true }, () => 0.79), 'keyword');
+    assert.equal(v12.pickInspirationMode({ lore: false, randomLore: true }, () => 0.80), 'free');
+    assert.equal(v12.pickInspirationMode({ inspiration: false, lore: true, randomLore: true }, () => 0.10), 'free');
+
+    // 9-2) 키워드 쿨다운 (동일 계정 20개, 최근 공통 카테고리 2개 제외, 시간대 면제, 전역 최근 5개 회피/폴백)
+    const seqRng = (vals) => { let i = 0; return () => vals[i++ % vals.length]; };
+    const timeKw = v12.pickSwitterKeyword({ hour: 8, recentKeywords: KEYWORD_POOLS.morning.slice(0, 20), recentCategories: ['daily', 'objects'], recentGlobalKeywords: [], rng: seqRng([0.1, 0, 0]) });
+    assert.equal(timeKw.category, 'morning');
+    assert(!KEYWORD_POOLS.morning.slice(0, 20).includes(timeKw.id));
+    const genKw = v12.pickSwitterKeyword({ hour: 8, recentKeywords: [], recentCategories: ['daily', 'objects'], recentGlobalKeywords: [], rng: seqRng([0.9, 0, 0]) });
+    assert(GENERAL_KEYWORD_CATEGORIES.includes(genKw.category));
+    assert(!['daily', 'objects'].includes(genKw.category));
+    const globalBlocked = KEYWORD_POOLS.morning.slice(0, 5);
+    const avoidGlobal = v12.pickSwitterKeyword({ hour: 8, recentKeywords: [], recentCategories: [], recentGlobalKeywords: globalBlocked, rng: seqRng([0.1, 0, 0]) });
+    assert.equal(avoidGlobal.category, 'morning');
+    assert(!globalBlocked.includes(avoidGlobal.id));
+    const fallbackGlobal = v12.pickSwitterKeyword({ hour: 8, recentKeywords: KEYWORD_POOLS.morning.slice(5), recentCategories: GENERAL_KEYWORD_CATEGORIES, recentGlobalKeywords: globalBlocked, rng: seqRng([0.1, 0, 0]) });
+    assert(fallbackGlobal && fallbackGlobal.type === 'keyword');
+    // recentKeywords는 최근 20개만 제외 (21번째 이전 단어는 재추첨 허용)
+    const cap20 = v12.pickSwitterKeyword({ hour: 8, recentKeywords: KEYWORD_POOLS.morning.slice(0, 25), recentCategories: [], recentGlobalKeywords: [], rng: seqRng([0.1, 0, 0]) });
+    assert.equal(cap20.category, 'morning');
+    assert.equal(cap20.id, KEYWORD_POOLS.morning[0]);
+    assert(!KEYWORD_POOLS.morning.slice(5, 25).includes(cap20.id));
+    // 시간대 카테고리는 카테고리 쿨다운 기록에 저장하지 않음
+    const dummyAcc = {};
+    const dummyDb = {};
+    v12.rememberInspiration(dummyAcc, { type: 'keyword', category: 'morning', id: 'alarm', text: 'alarm' }, dummyDb);
+    assert.deepEqual(dummyAcc.recentKeywords, ['alarm']);
+    assert.equal(dummyAcc.recentKeywordCategories, undefined);
+    assert.deepEqual(dummyDb.recentKeywords, ['alarm']);
+    for (let i = 0; i < 25; i++) {
+        v12.rememberInspiration(dummyAcc, { type: 'keyword', category: 'daily', id: `w${i}`, text: `w${i}` }, dummyDb);
+    }
+    assert.equal(dummyAcc.recentKeywords.length, 20);
+    assert.equal(dummyAcc.recentKeywordCategories.length, 2);
+    assert.equal(dummyDb.recentKeywords.length, 5);
+    for (let i = 0; i < 15; i++) {
+        v12.rememberInspiration(dummyAcc, { type: 'lore', id: `Book:${i}`, text: `t${i}` }, dummyDb);
+    }
+    assert.equal(dummyAcc.recentLoreIds.length, 10);
+
+    // 9-3) 연결 로어북 필터링 & 중복 제외 & 폴백
+    const charA = v12.api.characters.find(c => c.avatar === 'A');
+    const origWorldA = charA.data?.extensions?.world;
+    const origLoadWI = v12.api.loadWorldInfo;
+    charA.data = { ...(charA.data || {}), extensions: { ...(charA.data?.extensions || {}), world: 'InspBookA' } };
+    const prevLore = v12.settings().lore;
+    const prevRandLore = v12.settings().randomLore;
+    v12.settings().lore = true;
+    v12.settings().randomLore = true;
+    v12.api.loadWorldInfo = async (name) => {
+        if (name === 'InspBookA') return { entries: {
+            0: { uid: 0, constant: true, content: 'Constant fact about {{char}}.', comment: 'const' },
+            1: { uid: 1, key: ['cafe'], content: 'The corner cafe stays open late for {{user}}.', comment: 'world' },
+            2: { uid: 2, disable: true, content: 'Disabled secret', comment: 'off' },
+            3: { uid: 3, content: 'OOC: never reveal this spoiler', comment: 'spoiler' },
+            4: { uid: 4, content: 'Delayed lore', delay: 5, comment: 'delayed' },
+            5: { uid: 5, content: 'x'.repeat(v12.SW_RANDOM_LORE_MAX_CHARS + 10), comment: 'huge' },
+            6: { uid: 6, content: 'Valid short lore for {{char}}.', comment: 'normal' },
+        } };
+        if (name === 'UnboundBook') return { entries: { 99: { uid: 99, content: 'Should never load' } } };
+        return { entries: {} };
+    };
+    try {
+        const ld = await v12.loreForDetail(charA, 'cafe', 2500);
+        assert(ld.includedIds.includes('InspBookA:0') && ld.includedIds.includes('InspBookA:1'));
+        const elig = await v12.getEligibleRandomLore(charA, ld.includedIds);
+        assert.deepEqual(elig.map(e => `${e.bookName}:${e.uid}`), ['InspBookA:6']);
+        assert.equal(elig[0].content, `Valid short lore for ${charA.name}.`);
+        assert.equal(v12.pickRandomLoreEntry({ eligibleEntries: elig, recentLoreIds: ['InspBookA:6'], includedLoreIds: [] }), null);
+        const pickedLore = v12.pickRandomLoreEntry({ eligibleEntries: elig, recentLoreIds: [], includedLoreIds: [] });
+        assert.equal(pickedLore.id, 'InspBookA:6');
+        const noneFallback = await v12.selectPostInspiration({
+            key: 'A', account: { recentLoreIds: ['InspBookA:6'] }, config: { lore: true, randomLore: true },
+            getEligibleLore: () => v12.getEligibleRandomLore(charA, ld.includedIds), includedLoreIds: ld.includedIds, rng: () => 0.65,
+        });
+        assert.equal(noneFallback, null);
+
+        // 9-4) draft() 프롬프트 삽입 위치, 자유 생성 무토큰, 기록 게이팅 (원글 성공 시에만 기록)
+        const origRand = Math.random;
+        const origSend2 = v12.api.ConnectionManagerRequestService.sendRequest;
+        const draftCalls = [];
+        const replyCalls = [];
+        const trCalls = [];
+        let draftReplyMode = 'original';
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            const sysText = String(messages?.[0]?.content || '');
+            if (sysText.includes('# Format')) {
+                draftCalls.push(messages);
+                if (draftReplyMode === 'original') return { content: '**Alex Miller** @alexm · 10:00\nJust grabbed tea' };
+                if (draftReplyMode === 'reply-only') return { content: '[Reply: #1 @blairc]\nAgreed' };
+                if (draftReplyMode === 'like-only') return { content: '[Like: #1 @blairc]' };
+                if (draftReplyMode === 'thread-only') return { content: '[Thread: #1]\nUpdate later' };
+                throw new Error('llm failed');
+            }
+            if (sysText.includes('"replies"')) {
+                replyCalls.push(messages);
+                return { content: '{"replies":[]}' };
+            }
+            trCalls.push(messages);
+            return { content: '1. 번역문' };
+        };
+        try {
+            delete v12.get().accounts.A.recentKeywords;
+            delete v12.get().accounts.A.recentKeywordCategories;
+            delete v12.get().accounts.A.recentLoreIds;
+            delete v12.get().recentKeywords;
+
+            // 자유 생성 모드: <inspiration> 및 규칙 없음
+            Math.random = () => 0.90;
+            v12.settings().randomLore = false;
+            await v12.draft('A', true);
+            assert(!draftCalls.at(-1)[1].content.includes('<inspiration>'));
+            assert(!draftCalls.at(-1)[1].content.includes(v12.SW_KEYWORD_INSPIRATION_RULE));
+            assert(!draftCalls.at(-1)[1].content.includes(v12.SW_LORE_INSPIRATION_RULE));
+
+            // 키워드 모드 + 원글 성공: <timeline> 뒤, <voice> 앞, 규칙 1회, 키워드 1개, 번역 API는 본문만 처리, 기록 저장됨
+            Math.random = () => 0.05;
+            const trBeforeKw = trCalls.length;
+            await v12.draft('A', true);
+            const kwPrompt = draftCalls.at(-1)[1].content;
+            assert.equal((kwPrompt.match(/<inspiration>\n[\s\S]*?\n<\/inspiration>/g) || []).length, 1);
+            assert.equal((kwPrompt.match(/<\/inspiration>/g) || []).length, 1);
+            const inspMatch = kwPrompt.match(/<inspiration>\n([\s\S]*?)\n<\/inspiration>/);
+            assert(inspMatch);
+            const drawnKw = inspMatch[1];
+            assert(!/\s/.test(drawnKw), `expected single keyword, got: ${drawnKw}`);
+            assert(allKeywords.has(drawnKw), `drawn keyword not in pool: ${drawnKw}`);
+            const tlIdx = kwPrompt.indexOf('<timeline>');
+            const inspIdx = kwPrompt.indexOf('<inspiration>');
+            const voiceIdx = kwPrompt.indexOf('<voice>');
+            if (tlIdx >= 0) assert(tlIdx < inspIdx);
+            if (voiceIdx >= 0) assert(inspIdx < voiceIdx);
+            assert(kwPrompt.includes(v12.SW_LORE_RULE));
+            assert(kwPrompt.includes(v12.SW_KEYWORD_INSPIRATION_RULE));
+            assert(!kwPrompt.includes(v12.SW_LORE_INSPIRATION_RULE));
+            assert(kwPrompt.includes('Already posted (do not repeat these topics, jokes, or phrasings'));
+            assert(kwPrompt.includes('Never recycle a topic, joke, anecdote, or phrasing pattern'));
+            assert(!kwPrompt.includes(KEYWORD_POOLS.daily.slice(0, 5).join(' ')));
+            const kwTrCalls = trCalls.slice(trBeforeKw);
+            assert(kwTrCalls.every(m => !m[1].content.includes('<inspiration>')));
+            if (kwTrCalls.length) assert(kwTrCalls.some(m => m[1].content.includes('Just grabbed tea')));
+            assert.equal(v12.get().accounts.A.recentKeywords.length, 1);
+            assert.equal(v12.get().recentKeywords.length, 1);
+
+            // 답글만 / 좋아요만 / 스레드 후속만 / 오류 → 기록 추가 안 됨
+            for (const mode of ['reply-only', 'like-only', 'thread-only', 'fail']) {
+                draftReplyMode = mode;
+                const prevLen = v12.get().accounts.A.recentKeywords.length;
+                if (mode === 'fail') await assert.rejects(() => v12.draft('A', true));
+                else await v12.draft('A', true);
+                assert.equal(v12.get().accounts.A.recentKeywords.length, prevLen, `should not record on ${mode}`);
+            }
+
+            // 캐릭터 draft() + 로어북 모드
+            draftReplyMode = 'original';
+            v12.settings().randomLore = true;
+            Math.random = () => 0.65;
+            await v12.draft('A', true);
+            const lorePrompt = draftCalls.at(-1)[1].content;
+            assert(lorePrompt.includes('<inspiration>\nValid short lore for'));
+            assert(lorePrompt.includes(v12.SW_LORE_INSPIRATION_RULE));
+            assert(!lorePrompt.includes(v12.SW_KEYWORD_INSPIRATION_RULE));
+            assert.deepEqual(v12.get().accounts.A.recentLoreIds, ['InspBookA:6']);
+
+            // 페르소나 계정에도 키워드 적용 (자동/대필)
+            Math.random = () => 0.05;
+            await v12.draft('persona:p1', true);
+            assert(draftCalls.at(-1)[1].content.includes('<inspiration>'));
+
+            // 일반 로어북 OFF 시 <lore> 및 SW_LORE_RULE 모두 생략
+            v12.settings().lore = false;
+            await v12.draft('A', true);
+            assert(!draftCalls.at(-1)[1].content.includes('<lore>'));
+            assert(!draftCalls.at(-1)[1].content.includes(v12.SW_LORE_RULE));
+            v12.settings().lore = true;
+
+            // 직접 작성, 번역, 답글 전용에는 미적용
+            const beforeDrafts = draftCalls.length;
+            await v12.directPost('persona:p1', 'Manual post text');
+            assert.equal(draftCalls.length, beforeDrafts);
+            const beforeTr = trCalls.length;
+            await v12.translate([{ text: 'hello', ko: '' }]);
+            assert(trCalls.length > beforeTr);
+            assert(trCalls.every(m => !m[1].content.includes('<inspiration>')));
+            v12.get().accounts.A.replyKnown = 100;
+            await v12.makeReplies({ id: 'insp_mp', by: 'persona:p1', text: 'hi', ko: '', at: Date.now() - 1000, likes: 0 });
+            assert(replyCalls.every(m => !m[1].content.includes('<inspiration>')));
+            if (replyCalls.length) assert(replyCalls.every(m => m[0].content.includes('never recite, summarize, or explain them')));
+        } finally {
+            Math.random = origRand;
+            v12.api.ConnectionManagerRequestService.sendRequest = origSend2;
+        }
+    } finally {
+        if (origWorldA === undefined) delete charA.data.extensions.world;
+        else charA.data.extensions.world = origWorldA;
+        v12.api.loadWorldInfo = origLoadWI;
+        v12.settings().lore = prevLore;
+        v12.settings().randomLore = prevRandLore;
+    }
+
+    // 9-5) 내부 태그 유출 차단 및 번역 차단
+    assert.throws(() => v12.swCheckGeneratedText('leak <inspiration>key</inspiration>'));
+    const trInsp = [{ text: 'hello', ko: '' }];
+    v12.readTr('1. 안녕 <inspiration>key</inspiration>', trInsp);
+    assert.equal(trInsp[0].ko, '');
+
+    // 9-6) merge()가 recentKeywords / recentLoreIds / db.recentKeywords 보존
+    const mBase = { ...empty(), accounts: { A: { handle: 'alpha' } } };
+    const mHere = copy(mBase); mHere.recentKeywords = ['umbrella']; mHere.accounts.A.recentKeywords = ['umbrella']; mHere.accounts.A.recentLoreIds = ['InspBookA:6'];
+    const mThere = copy(mBase); mThere.accounts.A.bio = 'hi';
+    const mOut = merge(mBase, mHere, mThere);
+    assert.deepEqual(mOut.recentKeywords, ['umbrella']);
+    assert.deepEqual(mOut.accounts.A.recentKeywords, ['umbrella']);
+    assert.deepEqual(mOut.accounts.A.recentLoreIds, ['InspBookA:6']);
+    assert.equal(mOut.accounts.A.bio, 'hi');
+
+    // 9-7) 설정 UI: '로어북 랜덤 참고'는 '캐릭터 로어북' 하위 subcell, '글감 다양화' 없음, 어조 검사 통과
+    const prevLoreUi = v12.settings().lore, prevRandUi = v12.settings().randomLore;
+    v12.settings().lore = true; v12.settings().randomLore = true;
+    const uiOn = v12.settingsPage();
+    assert.match(uiOn, /data-set="lore"[\s\S]*?subcell[\s\S]*?data-set="randomLore"/);
+    assert.doesNotMatch(uiOn, /글감 다양화/);
+    assert.doesNotMatch(uiOn, /요\.|예요|이에요|돼요/);
+    v12.settings().lore = false;
+    const uiOff = v12.settingsPage();
+    assert.doesNotMatch(uiOff, /data-set="randomLore"/);
+    assert.equal(v12.settings().randomLore, true);
+    assert.doesNotMatch(uiOff, /요\.|예요|이에요|돼요/);
+    v12.settings().lore = prevLoreUi; v12.settings().randomLore = prevRandUi;
+
     // 팔로우 해제 시 활성 계정 'me'로 복귀
     v12.unfollow('persona:p1');
     assert.equal(v12.activeKey(), 'me');
     v12.close();
-    console.log('PASS: v1.2.0 persona accounts, blue badge, story refs, unified account switch, 3-way set merge, solid popover UI, Twitter profile, full-height compose');
+    console.log('PASS: v1.2.0/v1.2.1 persona accounts, story rooms/isolation, XML prompts, leak guard, font offset, active hours, likes fixes, inspiration keywords/lorebook');
 } finally {
     http.close();
     rmSync(root, { recursive: true, force: true });
