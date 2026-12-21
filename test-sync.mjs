@@ -26,6 +26,15 @@ two.posts = [];
 assert.equal(merge(original, mobile, two).posts.length, 0);
 console.log('PASS: import, deduplication, per-field edits, deleted threads');
 
+const firstLike = copy(original), secondLike = copy(original);
+Object.assign(firstLike.posts[0], { likedBy: ['A'], likedAt: { A: 100 } });
+Object.assign(secondLike.posts[0], { likedBy: ['B'], likedAt: { B: 200 } });
+const combined = merge(original, firstLike, secondLike).posts[0];
+assert.deepEqual(combined.likedAt, { A: 100, B: 200 });
+const reposts = copy(original);
+reposts.posts.push({ ...post('rt'), text: '', repostOf: 'old' }, { ...post('quote'), repostOf: 'old' });
+assert.deepEqual(merge(original, reposts, empty()).posts.map(p => p.id), ['quote']);
+
 const st = process.env.ST_ROOT;
 assert(st, 'Set ST_ROOT to the local SillyTavern source tree');
 const dep = path => import(pathToFileURL(join(st, path)).href);
@@ -51,7 +60,7 @@ const url = 'http://127.0.0.1:' + http.address().port;
 const headers = () => ({ 'Content-Type': 'application/json' });
 const transport = (who = 'test') => (path, options) => fetch(url + path, { ...options, headers: { ...options.headers, 'X-Test-User': who } });
 const source = readFileSync(new URL('./index.js', import.meta.url), 'utf8');
-function client(data = new Map(), accept = true, backend = transport()) {
+function client(data = new Map(), accept = true, backend = transport(), userAvatar = '') {
     const lf = { getItem: async k => copy(data.get(k) ?? null), setItem: async (k,v) => data.set(k, copy(v)), removeItem: async k => data.delete(k), keys: async () => [...data.keys()] };
     const api = { getRequestHeaders: headers, extensionSettings: {}, characters: [], getThumbnailUrl: (t, f) => `/thumb/${t}/${f}`, eventSource: { on() {} }, eventTypes: {} };
     const code = source.replace(/^import .*$/gm, '').replaceAll('import.meta.url', JSON.stringify(import.meta.url));
@@ -60,7 +69,7 @@ function client(data = new Map(), accept = true, backend = transport()) {
         empty, copy, merge, importLegacy, validate, createStore: h => createStore(h, backend),
         KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool,
         SillyTavern: { getContext: () => api, libs: { localforage: lf } },
-        user_avatar: '', document: stub, window: stub, confirm: () => accept,
+        user_avatar: userAvatar, document: stub, window: stub, confirm: () => accept,
         Image: class {}, matchMedia: () => ({}), setInterval() {}, setTimeout(callback, delay) {
             if (delay !== 15000) return setTimeout(callback, delay);
         },
@@ -70,12 +79,12 @@ function client(data = new Map(), accept = true, backend = transport()) {
             follow, unfollow, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES,
             activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
-            recentStoryForPersona, collectCharacterStory, distributeStoryMsgs, getStoryMessageLimit, checkNotes, accountHours, validHour, tick,
+            recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, planPostStory, rememberPostStory, splitPostNote, pairContext, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, getStoryMessageLimit, checkNotes, accountHours, validHour, tick,
             connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
             swBlock, swReference, swRefBlock, swCheckGeneratedText, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
-            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
+            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_STORY_RULE, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, directPost, directReply,
-            setView: patch => Object.assign(view, patch), getView: () => view,
+            onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
             close: () => clearTimeout(saveTimer) };
     `)(...Object.values(stubs));
 }
@@ -130,6 +139,15 @@ try {
     winner.release('A', jobs[winners.indexOf(true)]);
     await winner.writeDb();
     assert(!(await a.load()).accounts.A.busyUntil);
+    const cancelled = job('cancelled'), retry = job('retry');
+    assert(await winner.reserve('A', cancelled));
+    cancelled.ctrl.abort();
+    winner.release('A', cancelled);
+    assert(await winner.reserve('A', retry));
+    winner.release('A', cancelled);
+    assert.equal(winner.get().accounts.A.job, retry.id);
+    winner.release('A', retry);
+    await winner.writeDb();
     console.log('PASS: concurrent desktop/mobile saves and single generation claim');
     let partial = 0;
     const flaky = createStore(headers, (path, opts) => {
@@ -260,6 +278,18 @@ try {
     await assert.rejects(model.draft('A'), /stop before posting/);
     assert.match(prompts[2][1].content, /<rules>[\s\S]*standalone personal account is independent/);
     assert.match(prompts[2][1].content, /@social .*user's standalone SNS account/);
+    actors[0].description = '## SPEECH\nVOICE_MARKER';
+    actors[0].mes_example = '<START>VOICE_MARKER';
+    model.get().posts.push(
+        { ...post('own'), by: 'A', text: 'OWN_MARKER' },
+        { ...post('back'), by: 'A', text: 'BACK_MARKER', parentId: 'own', rootId: 'own' }
+    );
+    await assert.rejects(model.draft('A'), /stop before posting/);
+    const oncePrompt = prompts.at(-1)[1].content;
+    for (const marker of ['VOICE_MARKER', 'OWN_MARKER', 'BACK_MARKER', 'Maintain each character']) {
+        assert.equal(oncePrompt.split(marker).length, 2, marker);
+    }
+    assert.doesNotMatch(oncePrompt, /<story>|<sw_state>|<examples>/);
     console.log('PASS: independent SNS identity, distinct and shared personas, one reply request');
 
     // ── Switter v1.2.0 검증 ──
@@ -456,6 +486,20 @@ try {
     assert.equal(v12.activeKey(), 'me');
     const likeTarget = { id: 'lt1', by: 'B', text: 'like test', ko: '', at: now, likes: 0 };
     v12.get().posts.push(likeTarget);
+    {
+        const posts = v12.get().posts;
+        posts.push({ ...post('quote'), repostOf: 'lt1' }, { ...post('later'), text: '', at: now + 600000, repostOf: 'lt1' });
+        assert.match(v12.actsHtml(likeTarget), /class="sw-act rt" data-rt="lt1".*?<i>1<\/i>/);
+        posts.splice(-2);
+        const list = {};
+        v12.attach({ hidden: true, contains: () => true, querySelector: sel => sel === '.sw-rlist' ? list : null });
+        v12.setView({ sheet: { t: 'story-rooms', rooms: Array.from({ length: 12 }, (_, i) => ({ file_id: '방_' + (i + 1), ts: now })) } });
+        v12.onInput({ target: { id: 'sw-rq', value: '방_12' } });
+        assert.match(list.innerHTML, /방_12/);
+        assert.equal(list.innerHTML.match(/data-roomtoggle/g).length, 1);
+        v12.setView({ sheet: null });
+        v12.attach(null);
+    }
     v12.toggleLike(likeTarget, 'me');
     v12.toggleSave(likeTarget, 'me');
     assert.equal(v12.isLikedBy(likeTarget, 'me'), true);
@@ -630,7 +674,7 @@ try {
         assert.match(du, /Multiple romantic relationships may coexist/);
         assert.doesNotMatch(du, /anti_echo/i);
         assert.doesNotMatch(source, /anti_echo|distinctive phrasing/i);
-        assert.match(du, /Start a genuinely new angle or moment instead of restating earlier posts or re-telling a main-story scene you already posted about/);
+        assert.match(du, /including earlier events and small details/);
         assert.match(du, /<people>/);
         assert.match(du, /<rules>/);
     } finally { globalThis.fetch = origFetch; }
@@ -758,6 +802,8 @@ try {
         assert.doesNotMatch(autoRes.text, /OLIVIA_SECRET/);
         assert(requestedFiles.every((f) => !f.endsWith('.jsonl')));
         // 수동 다중 방 선택 + 총 개수 상한 초과 금지(3개 요청 시 room_new 1 + room_old 2)
+        const wrongRoom = await v12.collectCharacterStory('A', 3, 'p1', 'Elizabeth Park', ['room_olivia']);
+        assert.equal(wrongRoom.text, '');
         const multiRes = await v12.collectCharacterStory('A', 3, 'p1', 'Elizabeth Park', ['room_new_p1', 'room_old_p1'], 6000);
         assert.equal(multiRes.roomCount, 2);
         assert.equal(multiRes.msgCount, 3);
@@ -796,6 +842,7 @@ try {
     const offPrompts = [];
     let offTurn = 0;
     v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+        if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
         offPrompts.push(messages);
         if (++offTurn === 1) return { content: '[Reply: #1 @blairc]\nNope\n***\n[Like: #1 @blairc]\n***\n**Alex Miller** @alexm · 10:00\nFresh original' };
         return { content: '[Repost: #1 @blairc]\nNope' };
@@ -818,7 +865,11 @@ try {
         return { content: 'Old lover reply' };
     };
     const countBeforeDr = v12.get().posts.length;
-    await v12.directReply('persona:p1', targetPost.id, 'Hey there');
+    const randomDr = Math.random;
+    Math.random = () => 0.01;
+    try {
+        await v12.directReply('persona:p1', addedPosts[0].id, 'Hey there');
+    } finally { Math.random = randomDr; }
     assert.equal(v12.get().posts.length, countBeforeDr + 1); // 본인 답글만 남고 캐릭터 대댓글 폐기
     v12.setRelDir('A', 'persona:p1', '');
     v12.api.ConnectionManagerRequestService.sendRequest = origSend;
@@ -1053,8 +1104,8 @@ try {
             assert(kwPrompt.includes(v12.SW_LORE_RULE));
             assert(kwPrompt.includes(v12.SW_KEYWORD_INSPIRATION_RULE));
             assert(!kwPrompt.includes(v12.SW_LORE_INSPIRATION_RULE));
-            assert(kwPrompt.includes('Already posted (do not repeat these topics, jokes, or phrasings'));
-            assert(kwPrompt.includes('Never recycle a topic, joke, anecdote, or phrasing pattern'));
+            assert(kwPrompt.includes('Already posted (use #number only for a genuine Thread update)'));
+            assert(kwPrompt.includes('Revisit a topic with a new detail or perspective'));
             assert(!kwPrompt.includes(KEYWORD_POOLS.daily.slice(0, 5).join(' ')));
             const kwTrCalls = trCalls.slice(trBeforeKw);
             assert(kwTrCalls.every(m => !m[1].content.includes('<inspiration>')));
@@ -1148,11 +1199,336 @@ try {
     assert.doesNotMatch(uiOff, /요\.|예요|이에요|돼요/);
     v12.settings().lore = prevLoreUi; v12.settings().randomLore = prevRandUi;
 
+    // 10) 본편 장문 결말 보존 · 미연결 페르소나 폴백 · 최신 관계(이별 등) 우선 반영 · 답글/대댓글 <story> 연동
+    const switched = [
+        { is_user: true, force_avatar: '/thumbnail?type=persona&file=p2', mes: 'Previous user' },
+        { is_user: false, mes: 'Reply to previous user' },
+        { is_user: true, force_avatar: '/thumbnail?type=persona&file=p1', mes: 'Current user' },
+        { is_user: false, mes: 'Current reply' },
+    ];
+    const filtered = v12.filterMessagesForPersona(switched, 'Alex', 'p1', 'Liz');
+    assert.equal(filtered.length, 2);
+    assert.doesNotMatch(filtered.rows.map(r => r.line).join('\n'), /previous/i);
+    assert.equal(v12.filterMessagesForPersona(switched, 'Alex', 'p2', 'Olivia'), null);
+    const rawLong = `<think>hidden chain</think><inner_info>private inner</inner_info><sola_hud><char_matrix>private hud</char_matrix></sola_hud><poc>secret</poc><div style="color:red">본문</div>Opening atmosphere. ${'filler words '.repeat(450)}We are breaking up right now. Goodbye.`;
+    assert(rawLong.length > 5500);
+    assert.equal(v12.cleanStoryMessage('<think>still streaming'), '');
+    const cleanedLong = v12.cleanStoryMessage(rawLong);
+    assert.doesNotMatch(cleanedLong, /hidden chain|private inner|private hud|secret|<think/i);
+    assert.match(cleanedLong, /<div style="color:red">본문<\/div>/);
+    assert.equal(v12.cleanStoryMessage('<details>본문</details>'), '<details>본문</details>');
+    assert.equal(v12.cleanStoryMessage('<style>css</style><thought>x</thought>[[status]]x[[/status]]<cot>x</cot>본문'), '본문');
+    const excerptLong = v12.excerptStoryMessage(cleanedLong, true);
+    assert(excerptLong.includes('Opening atmosphere.'));
+    assert(excerptLong.includes('We are breaking up right now. Goodbye.'));
+    assert(excerptLong.includes(' … '));
+
+    const random10 = Math.random;
+    const origFetch10 = globalThis.fetch;
+    const origSend10 = v12.api.ConnectionManagerRequestService.sendRequest;
+    const origRelType = v12.relType('A', 'persona:p1');
+    const story10Msgs = [
+        { chat_metadata: { persona: '' } },
+        { is_user: true, name: 'Elizabeth Park', mes: 'Are we really ending this?', force_avatar: '/thumbnail?type=persona&file=p1' },
+        { is_user: false, name: 'Alex Miller', mes: rawLong },
+        { is_user: false, name: 'Alex Miller', mes: '   ' }, // 빈 스트리밍 자리표시자 제외 대상
+    ];
+    const unlinkedMsgs = [
+        { chat_metadata: { persona: '' } },
+        { is_user: true, name: 'Blair User', mes: 'Do not act like nothing happened.', force_avatar: '/thumbnail?type=persona&file=p_blair' },
+        { is_user: false, name: 'Blair Carter', mes: rawLong },
+    ];
+    const otherPersonaMsgs = [
+        { chat_metadata: { persona: 'p2' } },
+        { is_user: true, name: 'Olivia Han', mes: 'OLIVIA_STRICT_SECRET', force_avatar: '/thumbnail?type=persona&file=p2' },
+    ];
+    globalThis.fetch = async (u, opts) => {
+        if (String(u) === '/api/characters/chats') {
+            const body = JSON.parse(opts.body);
+            if (body.avatar_url === 'A') {
+                return new Response(JSON.stringify([
+                    { file_id: 'room_a_other', file_name: 'room_a_other.jsonl', last_mes: '2026-12-19T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'p2' } },
+                    { file_id: 'room_a_p1', file_name: 'room_a_p1.jsonl', last_mes: '2026-12-19T10:00:00Z', chat_items: 3, chat_metadata: { persona: '' } },
+                    { file_id: 'room_stale', last_mes: '2026-12-01T10:00:00Z', chat_metadata: { persona: 'p1' } },
+                ]), { status: 200 });
+            }
+            if (body.avatar_url === 'B') {
+                return new Response(JSON.stringify([
+                    { file_id: 'room_b_real', file_name: 'room_b_real.jsonl', last_mes: '2026-12-19T11:00:00Z', chat_items: 3, chat_metadata: { persona: 'p_blair' } },
+                ]), { status: 200 });
+            }
+        }
+        if (String(u) === '/api/chats/get') {
+            const body = JSON.parse(opts.body);
+            if (body.file_name === 'room_stale') return new Response(JSON.stringify([{ mes: 'Still together' }]));
+            if (body.file_name === 'room_a_p1') return new Response(JSON.stringify(story10Msgs), { status: 200 });
+            if (body.file_name === 'room_a_other') return new Response(JSON.stringify(otherPersonaMsgs), { status: 200 });
+            if (body.file_name === 'room_b_real') return new Response(JSON.stringify(unlinkedMsgs), { status: 200 });
+            return new Response('[]', { status: 200 });
+        }
+        return origFetch10(u, opts);
+    };
+    try {
+        v12.clearStoryCaches();
+        v12.get().accounts.A.storyRef = true;
+        v12.get().accounts.A.storyMsgs = 20;
+        v12.get().accounts.A.replyKnown = 100;
+        // 10-a) 명시적 연결 캐릭터(A ↔ p1): p2 방은 계속 차단하고 p1 방의 장문 결말을 보존하며 빈 메시지 제외
+        const aStory = await v12.resolveCharacterStory('A', null, 8000);
+        assert.equal(aStory.msgCount, 2, 'empty streaming message must be excluded');
+        assert.match(aStory.text, /We are breaking up right now\. Goodbye\./);
+        assert.doesNotMatch(aStory.text, /OLIVIA_STRICT_SECRET|hidden chain|<details/i);
+
+        assert.equal(await v12.recentStoryBrief('A', 6, 1800, 'persona:p2'), '');
+        v12.get().accounts.A.storyRef = false;
+        assert.equal(await v12.recentStoryBrief('A'), '');
+        v12.get().accounts.A.storyRef = true;
+
+        // 10-b) 명시적 연결이 없는 캐릭터(B) + 다른 전역 user_avatar: 방이 누락되지 않고 실제 대화 페르소나를 잡음
+        const v12u = client(new Map(), true, transport('u10'), 'other_persona.png');
+        assert(await v12u.loadDb(true));
+        v12u.api.characters = [
+            { name: 'Blair Carter', avatar: 'B', description: 'Calm friend.', chat: 'room_b_real.jsonl' },
+        ];
+        v12u.api.powerUserSettings = {
+            personas: { other_persona: 'Other', 'other_persona.png': 'Other', p_blair: 'Blair User' },
+            persona_descriptions: { 'other_persona.png': { description: '', connections: [] }, p_blair: { description: 'Actual partner', connections: [] } },
+        };
+        v12u.get().accounts = { B: { handle: 'blairc', bio: 'hi', auto: true, autoReply: true, autoLike: true, autoRepost: true, perDay: 2, followedAt: now } };
+        const bStory = await v12u.resolveCharacterStory('B', null, 8000);
+        assert.match(bStory.text, /We are breaking up right now\. Goodbye\./);
+        assert.equal(bStory.usedPersonaId, 'p_blair');
+        assert.equal(bStory.persona.name, 'Blair User');
+        v12u.api.characters[0].description = 'Partner of {{user}}.';
+        v12u.api.characters[0].mes_example = 'Hey {{user}}!';
+        let resolvedPrompt;
+        v12u.api.generateRaw = async ({ prompt }) => {
+            resolvedPrompt = prompt;
+            return '[Like: #999 @nobody]';
+        };
+        await v12u.draft('B', true);
+        assert.match(resolvedPrompt, /Partner of Blair User/);
+        assert.match(resolvedPrompt, /Hey Blair User!/);
+        assert.match(resolvedPrompt, /Actual partner/);
+        v12u.close();
+
+        // 10-c) draft() 프롬프트: 시간순 <story> 헤더, 이별 결말, 강화된 SW_STORY_RULE 포함
+        const calls10 = [];
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: '[Like: #999 @nobody]' };
+        };
+        await v12.draft('A', true);
+        const draftPrompt10 = calls10[0][1].content;
+        assert.match(draftPrompt10, /Each chat runs oldest to newest/);
+        assert.match(draftPrompt10, /We are breaking up right now\. Goodbye\./);
+        assert.match(draftPrompt10, /<persona>\s*Elizabeth Park/);
+        assert.match(draftPrompt10, /own era, world, culture, knowledge and values/);
+        assert.doesNotMatch(draftPrompt10, /hidden chain|private inner|private hud|OLIVIA_STRICT_SECRET/);
+        assert(draftPrompt10.includes(v12.SW_STORY_RULE));
+        assert.match(draftPrompt10, /latest exchanges in each chat override older relationship labels/);
+
+        // 10-d) makeReplies() 및 directReply(): 아는 사이/연결 페르소나엔 최신 본편 상태 전달, stranger엔 차단
+        v12.setRelDir('A', 'persona:p1', 'lover');
+        Math.random = () => 0.01;
+        calls10.length = 0;
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: JSON.stringify({ replies: [{ by: 'alexm', to: 'post', text: '그만해.' }] }) };
+        };
+        const pBreakup = { id: 'p_brk_1', by: 'persona:p1', text: '@alexm Hey', manual: true, ko: '', at: now - 1000, likes: 0 };
+        v12.get().posts.push(pBreakup);
+        await v12.makeReplies(pBreakup);
+        assert(calls10.length >= 1);
+        assert.match(calls10[0][0].content, /own era, world, culture, knowledge and values/);
+        assert.match(calls10[0][0].content, /Use private relationship context only for the named pair/);
+        assert.match(calls10[0][1].content, /\[Private relationship with @/);
+        assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
+
+        calls10.length = 0;
+        const pCharPost = { id: 'p_brk_2', by: 'A', text: 'Out late', ko: '', at: now - 1000, likes: 0 };
+        v12.get().posts.push(pCharPost);
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: '오늘은 안 돼.' };
+        };
+        const beforeUpdates = v12.get().posts;
+        v12.get().posts = [pCharPost];
+        const update = (text, ms, props = {}) => ({ ...pCharPost, id: text, text, at: now + ms, ...props });
+        v12.get().posts.push(
+            update('FORMS_CLOSED', -900, { threadId: pCharPost.id }),
+            update('OLDER_MISC', -800), update('LATEST_OWN', -700),
+            update('IGNORE_OTHER', -600, { by: 'B' }),
+            update('IGNORE_QUOTE', -500, { repostOf: 'x' }),
+            update('IGNORE_REPLY', -400, { parentId: 'x' }),
+            update('IGNORE_FUTURE', 3600000),
+        );
+        await v12.directReply('persona:p1', pCharPost.id, 'Are you okay?');
+        assert.equal(calls10.length, 1);
+        assert.match(calls10[0][0].content, /own era, world, culture, knowledge and values/);
+        assert.match(calls10[0][0].content, /Use <story> only for current relationship boundaries/);
+        assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
+
+        const checkBack = messages => {
+            assert.match(messages[0].content, /earlier activity is still ongoing/);
+            assert.match(messages[1].content, /FORMS_CLOSED[\s\S]*LATEST_OWN/);
+            assert.doesNotMatch(messages[1].content, /IGNORE_|OLDER_MISC/);
+        };
+        checkBack(calls10[0]);
+        const oldRels = copy(v12.get().rels);
+        const actor = v12.get().accounts.A;
+        const oldRate = actor.replyStranger;
+        actor.replyStranger = 100;
+        const prevBio = v12.get().accounts.B.bio;
+        v12.get().accounts.B.bio = 'PUBLIC_BIO_MARKER';
+        v12.setRelDir('B', 'A', 'stranger');
+        v12.setRelDir('C', 'A', 'friend');
+        calls10.length = 0;
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: JSON.stringify({ replies: messages[0].content.includes('the poster writes nothing here')
+                ? [{ by: 'blairc', to: 'post', text: '좀 쉬어.' }] : [] }) };
+        };
+        await v12.makeReplies({ ...pCharPost, text: '@blairc @chrism Still working' });
+        assert.equal(calls10.length, 3);
+        checkBack(calls10[0]);
+        assert.doesNotMatch(calls10[1][1].content, /FORMS_CLOSED|LATEST_OWN|Later posts by/);
+        checkBack(calls10[2]);
+        assert.equal(calls10[2][1].content.split('PUBLIC_BIO_MARKER').length, 2);
+        v12.get().accounts.B.bio = prevBio;
+        actor.replyStranger = oldRate;
+        v12.get().rels = oldRels;
+        v12.get().posts = beforeUpdates;
+        console.log('PASS: direct and automatic reply-back updates, public-only stranger prompt');
+
+        // 원글 네 번의 실제 요청 조립과 후처리. 제공된 로컬 샘플은 모의 API에만 전달한다.
+        const sample = process.env.SW_STORY_SAMPLE;
+        const turns = sample && readFileSync(sample, 'utf8').split('----------').filter(x => x.trim());
+        const firstSpeaker = turns && turns[0].trim().split(/\r?\n/)[0];
+        const records = sample ? turns.map(x => {
+            const [name, ...body] = x.trim().split(/\r?\n/);
+            return { name, is_user: name !== firstSpeaker, mes: body.join('\n') };
+        }) : Array.from({length:9}, (_,i) => ({ is_user:[1,3,5].includes(i), mes:'turn'+i+' '+String(i).repeat([3900,1200,10800,1100,5800,1100,5400,4200,4900][i]) }));
+        story10Msgs.splice(1, story10Msgs.length - 1, ...records.map((m,i) => ({...m, mes:'ROW_'+i+' '+m.mes})));
+        v12.clearStoryCaches();
+        const account = v12.get().accounts.A;
+        const seen = new Set();
+        const publicPosts = [];
+        const prompts = [];
+        let mode = 'post';
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            if (!messages[0].content.includes('# Format')) return { content:'{"replies":[]}' };
+            prompts.push(messages[1].content);
+            if (mode === 'error') throw Error('mock-failure');
+            if (mode === 'quote') return {content:'[Repost: #1]\n인용만'};
+            return { content:'원글 '+prompts.length+'\n<sw_state>PAIR_PRIVATE_NOTE</sw_state>' };
+        };
+        for (let i=0; i<4; i++) {
+            const made = await v12.draft('A', true);
+            publicPosts.push(made);
+            assert.equal(made.text,'원글 '+(i+1));
+            const story = prompts.at(-1).split('<story>\n')[1].split('\n</story>')[0].split('\n').slice(1).join('\n');
+            const ids = [...story.matchAll(/ROW_(\d+)/g)].map(m=>Number(m[1]));
+            assert(ids.includes(8));
+            assert(story.length<=16000);
+            for (const n of [1,3,5]) assert.equal(ids.includes(n),ids.includes(n+1));
+            ids.forEach(n=>seen.add(n));
+            if (sample) console.log('sample',i+1,ids.map(n=>n+1),story.length);
+        }
+        assert.equal(prompts.length,4);
+        for (const msg of prompts) {
+            assert.equal(msg.split('Maintain each character').length, 2);
+            assert.equal(msg.split('</story>').length, 2);
+            assert.doesNotMatch(msg, /no notes or explanations|PAIR_PRIVATE_NOTE/);
+        }
+        for (const msg of prompts.slice(1)) assert.doesNotMatch(msg, /<sw_state>/);
+        assert.equal(seen.size,9);
+        assert.match(prompts[0],/<sw_state>/);
+        assert.doesNotMatch(JSON.stringify(publicPosts),/PAIR_PRIVATE_NOTE|sw_state/);
+        assert.equal(await v12.pairContext('A','persona:p1'),'PAIR_PRIVATE_NOTE');
+        assert.equal(await v12.pairContext('A','B'),'');
+        assert.equal(await v12.pairContext('A','persona:p2'),'');
+        assert.equal(await v12.pairContext('A','me'),'');
+        assert(!JSON.stringify(v12.get()).includes('PAIR_PRIVATE_NOTE'));
+        const cachedCalls = [];
+        const originalMock = v12.api.ConnectionManagerRequestService.sendRequest;
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            if (messages[0].content.includes('Use <story> only')) {
+                cachedCalls.push(messages[1].content);
+                return {content:'오늘은 그만.'};
+            }
+            return {content:'{"replies":[]}'};
+        };
+        await v12.directReply('persona:p1', pCharPost.id, '한 번만 더 물을게.');
+        assert.equal(cachedCalls.length,1);
+        assert.match(cachedCalls[0],/PAIR_PRIVATE_NOTE/);
+        assert.doesNotMatch(cachedCalls[0],/ROW_/);
+        account.storyRef = false;
+        assert.equal(await v12.pairContext('A','persona:p1'),'');
+        account.storyRef = true;
+        v12.api.ConnectionManagerRequestService.sendRequest = originalMock;
+        const counts = { ...account.storyUse };
+        assert(Object.keys(counts).length > 0);
+        mode='quote';
+        const quote = await v12.draft('A', true);
+        assert(quote?.repostOf);
+        assert.deepEqual(account.storyUse,counts);
+        mode='error';
+        await assert.rejects(v12.draft('A', true),/mock-failure/);
+        assert.deepEqual(account.storyUse,counts);
+        v12.clearStoryCaches();
+        story10Msgs.push({is_user:false, mes:'NEW_CHAT_STATE'});
+        assert.match(await v12.pairContext('A','persona:p1'),/NEW_CHAT_STATE/);
+        assert.deepEqual(v12.splitPostNote('공개\n<sw_state>미완성'), {text:'공개\n',note:''});
+        const room = (lines, id='room') => v12.storyRoom('A','p1',id,lines.map((line,i)=>({source:i,line,user:i===0})));
+        const short = room(['a','b','c','d']);
+        const tiny = v12.planPostStory([short]);
+        assert.equal(tiny.selected.size,4);
+        const huge = room(['short','x'.repeat(22000)+'MIDDLE'+'y'.repeat(22000),'latest'.repeat(1100)]);
+        const bounded = v12.planPostStory([huge]);
+        assert(bounded.text.length<=16000 && bounded.text.includes('MIDDLE') && bounded.text.includes('short'));
+        const cleanup = v12.planPostStory([room(['short','<style>'+'a'.repeat(20000)+'</style>original','latest'])]);
+        assert.match(cleanup.text,/original/);
+        assert.doesNotMatch(cleanup.text,/<style>/);
+        const holder = {storyUse:{old:5}};
+        v12.rememberPostStory(holder,tiny);
+        assert(!('old' in holder.storyUse));
+        assert.notEqual(short.rows[0].id,room(['a'],'other').rows[0].id);
+        console.log('PASS: original rotation, pair notes, overflow, quote and failure isolation');
+        // stranger 설정 시 makeReplies 및 directReply 모두 본편 상태 차단
+        v12.setRelDir('A', 'persona:p1', 'stranger');
+        calls10.length = 0;
+        v12.get().accounts.A.replyStranger = 100;
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: JSON.stringify({ replies: [{ by: 'alexm', to: 'post', text: '누구?' }] }) };
+        };
+        const pStr = { id: 'p_brk_3', by: 'persona:p1', text: '@alexm Hi there', manual: true, ko: '', at: now - 1000, likes: 0 };
+        v12.get().posts.push(pStr);
+        await v12.makeReplies(pStr);
+        assert(calls10.length >= 1);
+        assert.doesNotMatch(calls10[0][1].content, /ROW_|NEW_CHAT_STATE|PAIR_PRIVATE_NOTE|Private relationship with|<story>/);
+        calls10.length = 0;
+        v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+            calls10.push(messages);
+            return { content: '누구세요?' };
+        };
+        await v12.directReply('persona:p1', pCharPost.id, 'Wait');
+        assert.equal(calls10.length, 1);
+        assert.doesNotMatch(calls10[0][1].content, /ROW_|NEW_CHAT_STATE|PAIR_PRIVATE_NOTE|Private relationship with|<story>/);
+    } finally {
+        Math.random = random10;
+        globalThis.fetch = origFetch10;
+        v12.api.ConnectionManagerRequestService.sendRequest = origSend10;
+        v12.setRelDir('A', 'persona:p1', origRelType);
+        v12.clearStoryCaches();
+    }
+
     // 팔로우 해제 시 활성 계정 'me'로 복귀
     v12.unfollow('persona:p1');
     assert.equal(v12.activeKey(), 'me');
     v12.close();
-    console.log('PASS: v1.2.0/v1.2.1 persona accounts, story rooms/isolation, XML prompts, leak guard, font offset, active hours, likes fixes, inspiration keywords/lorebook');
+    console.log('PASS: v1.2.0/v1.2.1 persona accounts, story rooms/isolation, XML prompts, leak guard, font offset, active hours, likes fixes, inspiration keywords/lorebook, live story canon');
 } finally {
     http.close();
     rmSync(root, { recursive: true, force: true });

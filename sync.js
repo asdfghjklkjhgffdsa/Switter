@@ -29,6 +29,9 @@ function fields(base, here, there) {
             const removed = new Set([...bSet].filter(x => !hSet.has(x)));
             result[k] = [...new Set([...tArr.filter(x => !removed.has(x)), ...added])];
         }
+        else if (k === 'likedAt' && record(here[k]) && record(there[k]) && !record(base[k])) {
+            result[k] = fields({}, here[k], there[k]);
+        }
         else if (!(k in here)) delete result[k];
         else if (record(here[k]) && record(there[k]) && record(base[k])) result[k] = fields(base[k], here[k], there[k]);
         else if (k in base && !(k in there) && record(here[k])) continue;
@@ -54,11 +57,11 @@ export function merge(base, here, there) {
         before.delete(p.id);
     }
     for (const id of before.keys()) rows.delete(id);
-    // A delayed reply cannot bring back a removed thread.
     // A delayed reply cannot bring back a removed thread or a removed parent reply (repeat for chains).
     for (let gone = true; gone;) {
         gone = false;
-        for (const [id, p] of rows) if ((p.rootId && !rows.has(p.rootId)) || (p.parentId && !rows.has(p.parentId))) { rows.delete(id); gone = true; }
+        for (const [id, p] of rows) if ((p.rootId && !rows.has(p.rootId)) || (p.parentId && !rows.has(p.parentId))
+            || (!p.text && p.repostOf && !rows.has(p.repostOf))) { rows.delete(id); gone = true; }
     }
     return { ...merged, posts: [...rows.values()] };
 }

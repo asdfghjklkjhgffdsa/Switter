@@ -428,11 +428,9 @@
 .swn-time { font-size: var(--sw-font-meta); color: rgba(60, 60, 67, .6); }
 .swn-body b { display: block; font-weight: 600; }
 .swn-body span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 1px; }
-@media (prefers-color-scheme: dark) {
-    .swn { background: #242426; border-color: rgba(255, 255, 255, .12); color: #fff; }
-    .swn-app .sw-logo { color: #fff; }
-    .swn-name, .swn-time { color: rgba(235, 235, 245, .6); }
-}
+#switter-notes.sw-dark .swn { background: #242426; border-color: rgba(255, 255, 255, .12); color: #fff; }
+#switter-notes.sw-dark .swn-app .sw-logo { color: #fff; }
+#switter-notes.sw-dark .swn-name, #switter-notes.sw-dark .swn-time { color: rgba(235, 235, 245, .6); }
 
 /* 시스템 프롬프트 추가 */
 #switter-panel .sw-inj { margin-bottom: 12px; }
