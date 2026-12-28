@@ -3,7 +3,7 @@
 // - 캐릭터는 실리 본편 최근 대화·카드에 연결된 로어북·연결된 페르소나를 참고해요 (읽기만).
 // - Switter에 올라온 글은 본편 프롬프트에 넣지 않아요.
 
-import { empty, copy, validate, merge, importLegacy, createStore } from './sync.js';
+import { empty, copy, validate, merge, importLegacy, createStore, timeoutSignal } from './sync.js';
 import { KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool } from './keywords.js';
 import { world_info } from '../../../world-info.js';
 import { getCharaFilename } from '../../../utils.js';
@@ -57,7 +57,7 @@ const SW_REPLY_FLOW_RULE = 'Jump straight into your own reaction or answer witho
 const SW_REPLY_VARIETY_RULE = "Give each reply its own angle so commenters don't sound alike.";
 const SW_EMOJI_RULE = 'Most posts have no emoji or hashtags. Use them sparingly, only when natural for {{char}}.';
 const SW_REPLY_EMOJI_RULE = 'Use emoji sparingly and only in character.';
-const SW_STORY_RULE = 'For new original posts, remember experiences in <story>, including earlier events and small details. Let the current mood carry over naturally, even when posting about something unrelated. For replies and quotes, use the public thread and timeline. Only for the linked persona pair, use their current relationship for tone. Keep private details private. The latest exchanges in each chat override older relationship labels. Keep each event tied to the people involved. After a breakup, drop couple nicknames and assumed intimacy unless you reconcile.';
+const SW_STORY_RULE = 'For new original posts, remember experiences in <story>, including earlier events and small details. Treat [Latest] as what happened most recently without letting older [Earlier] scenes overwrite it as if happening now. Do NOT force a specific mood or hide the character\'s personality — react however fits this character (acting normal, joking it off, staying quiet, venting, etc.). For replies and quotes, use the public thread and timeline. Only for the linked persona pair, use their current relationship for tone. Keep private details private. The latest exchanges in each chat override older relationship labels. Keep each event tied to the people involved. After a breakup, drop couple nicknames and assumed intimacy unless you reconcile.';
 const SW_MULTI_STORY_RULE = 'Keep each relationship, conversation and promise distinct. Multiple romantic relationships may coexist. Never assume others know about private interactions.';
 const SW_MULTI_ROOM_RULE = 'Multiple selected main-story chats are provided as separate blocks; keep their contexts and timelines distinct.';
 const SW_ONLINE_HABITS = 'Online behavior may differ from offline sociability. Judge posting and reply habits independently.';
@@ -68,7 +68,8 @@ const SW_LORE_INSPIRATION_RULE = 'Use <inspiration> only if it fits your post. A
 // 3단: 맨 위(시스템) 역할 + 형식 → 중간(내용) 카드…성격 → 맨 아래 짧은 최종 확인
 const APP_RULES = `# Format
 Write 1 to 3 items of {{char}}'s activity on the app right now, separated by a line with only ***. Each item is one of:
-- Original Post: **{{char}}** @{{handle}} · {{clock}} on the first line, then the post. Optional last line: [Link: title or URL]
+- Original Post: **{{char}}** @{{handle}} · {{clock}} on the first line, then the post. Optional separate line: [Link: title or URL]
+- Optional check-in for an original post or thread update: add [Place: short venue name] on its own line after the text, before any photo or link. Only when the poster would naturally tag a public place they are visiting. Match the post and photo. Omit for private places, addresses, coordinates, replies and reposts.
 - Thread follow-up: [Thread: #number], then the post. Only when something has believably changed since (hours or days later); stay consistent with the thread.
 - Reply: [Reply: #number @username], then the reply.
 - Repost: [Repost: #number @username], then an optional comment.
@@ -84,6 +85,8 @@ const FINAL_CHECK = `- Keep all SNS activity public-facing and platform-native. 
 - Follow the requested format without commentary.`;
 
 const DEFAULTS = {
+    photoEnabled: false, photoModel: 'z-image-turbo', photoPct: 15, photoAuto: false,
+    photoDailyLimit: 20, photoRetentionDays: 90,
     auto: true,            // 알아서 올리기
     profile: '',           // 연결 프로필 id ('' = 지금 연결)
     lang: 'English',       // 기본 글 언어
@@ -183,10 +186,10 @@ function applyServer(value, acknowledged = base) {
         for (const field of Object.keys(prev)) if (!Object.hasOwn(p, field)) delete prev[field];
         return Object.assign(prev, p);
     });
-    if (updated.offAt && !db.offAt) { gen++; for (const job of drafting.values()) job.ctrl.abort(); }
+    if (updated.offAt && !db.offAt) { gen++; for (const ctrl of photoJobs.values()) ctrl.abort(); for (const job of drafting.values()) job.ctrl.abort(); }
     db = { ...updated, ntAt: db.ntAt };
     if (db.enabled != null) settings().enabled = db.enabled;
-    if (!view.sheet && !panel?.querySelector('textarea:focus,input:focus')) render();
+    if (!view.sheet && !panel?.querySelector('textarea:focus,input:focus,select:focus')) render();
 }
 function journal(value) {
     localQueue = localQueue.then(() => value ? lf().setItem(journalKey, value) : lf().removeItem(journalKey))
@@ -205,12 +208,12 @@ function writeDb() {
     return serial(async () => {
         if (!ready || !dirty) return;
         const version = generation, here = snapshot(), before = base;
-        const result = await commitChange(remote => merge(before, here, remote || empty()));
+        const result = await commitChange(remote => mergeForSave(before, here, remote || empty()));
         applyServer(result.db, here);
         if (generation === version) { dirty = false; journal(null); }
         else journal({ base, data: snapshot(), at: Date.now() });
         updateWriteState();
-    }).catch(e => {
+    }).then(flushPhotoDeletes).catch(e => {
         report(e);
         if (dirty && !saveTimer) saveTimer = setTimeout(writeDb, 8000);
     });
@@ -289,7 +292,7 @@ async function boot(interactive) {
         const entry = await local.getItem(key);
         if (!entry) continue;
         if (!confirm('전송이 끝나지 않은 변경이 있어요. 다른 탭에서 저장 중이면 취소하세요. 지금 서버에 반영할까요?')) continue;
-        const result = await store.transaction(current => merge(validate(entry.base), validate(entry.data), current || empty()));
+        const result = await store.transaction(current => mergeForSave(validate(entry.base), validate(entry.data), current || empty()));
         server = result.db;
         if ((await local.getItem(key))?.at === entry.at) await local.removeItem(key);
     }
@@ -340,6 +343,18 @@ function settings() {
     if (raw.textSizeOffset === undefined && raw.textSize != null && raw.textSize !== '') {
         const prev = Number(raw.textSize);
         if (Number.isFinite(prev)) raw.textSizeOffset = Math.max(-4, Math.min(4, Math.round(prev - 15)));
+    }
+    // 이전 시험판의 100% 기본값만 한 번 낮추고 사용자가 이후 지정한 값은 유지한다.
+    if (!raw.photoDefaultsV2) {
+        if (raw.photoPct === 100) raw.photoPct = DEFAULTS.photoPct;
+        raw.photoDefaultsV2 = true;
+    }
+    // 기존 버전은 모델 선택 자체가 첨부 활성화였다.
+    if (raw.photoEnabled === undefined) raw.photoEnabled = includedPhotoModels.has(raw.photoModel);
+    if (!includedPhotoModels.has(raw.photoModel)) {
+        raw.photoEnabled = false;
+        raw.photoModel = DEFAULTS.photoModel;
+        raw.photoAuto = false;
     }
     all[MODULE] = { ...DEFAULTS, ...raw };
     return all[MODULE];
@@ -810,7 +825,7 @@ const DEFAULT_TR_PROMPT = `Translate posts and replies from a short-post app (li
 - Keep @usernames, #hashtags, emoji, URLs and people's names exactly as written.`;
 const TR_FORMAT = `Input lines are numbered; " / " marks a line break. Output the same numbers, one translated line each (keep " / " for line breaks), nothing else.`;
 function readTr(raw, todo) {
-    const t = String(raw || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```[a-z]*\n?/gi, '');
+    const t = stripPostTags(raw).replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```[a-z]*\n?/gi, '');
     let cur = null;
     const got = new Map();
     for (const line0 of t.split('\n')) {
@@ -967,15 +982,29 @@ function distributeStoryMsgs(total, count) {
 }
 function trimLinesToChars(lines, maxChars) {
     if (!lines.length || maxChars <= 0) return [];
+    // 마지막 1~2줄(특히 직전 사용자 말 + 긴 AI 답장)을 통째로 날리지 않도록 우선 균형 축소
+    const full = lines.join('\n');
+    if (full.length <= maxChars) return [...lines];
+    const minKeep = Math.min(2, lines.length);
     const out = [];
     let len = 0;
     for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i];
         const add = line.length + (out.length ? 1 : 0);
-        if (out.length && len + add > maxChars) break;
-        if (!out.length && line.length > maxChars) { out.push(line.slice(-maxChars)); break; }
+        if (out.length >= minKeep && len + add > maxChars) break;
         out.unshift(line);
         len += add;
+    }
+    if (out.length && out.join('\n').length > maxChars) {
+        const avail = Math.max(20, maxChars - Math.max(0, out.length - 1));
+        const ordered = out.map((t, i) => ({ t, i })).sort((a, b) => a.t.length - b.t.length);
+        let left = avail;
+        ordered.forEach((item, idx) => {
+            const cap = Math.max(16, Math.floor(left / (ordered.length - idx)));
+            const shrunk = shrinkStoryLine(item.t, cap);
+            out[item.i] = shrunk;
+            left = Math.max(0, left - shrunk.length);
+        });
     }
     return out;
 }
@@ -1040,7 +1069,7 @@ function planPostStory(rooms, counts = {}, random = Math.random) {
     for (const room of rooms) {
         const list = room.rows;
         rows.push(...list);
-        const n = list.length >= 2 && list.at(-1).line.length + list.at(-2).line.length + 1 <= 6000 ? 2 : 1;
+        const n = list.length >= 2 ? 2 : list.length;
         list.slice(-n).forEach(row => current.add(row));
         const past = list.slice(0, -n);
         for (let i = 0; i < past.length; i++) {
@@ -1250,7 +1279,7 @@ async function collectCharacterStory(charKey, limit, targetPersonaId = '', targe
                 const body = trimLinesToChars(f.lines, perMax).join('\n');
                 return picked.length > 1 ? `[Chat: ${f.id}]\n${body}` : body;
             });
-            const text = blocks.join('\n\n').slice(-maxChars);
+            const text = trimLinesToChars(blocks, maxChars).join('\n\n');
             const usedPersonaId = picked.at(-1)?.personaId || targetPersonaId || '';
             const postRooms = picked.map(f => storyRoom(charKey, f.personaId, f.id, f.rows));
             value = { text, postRooms, roomCount: picked.length, msgCount: picked.reduce((s, f) => s + f.lines.length, 0), missingRooms, usedPersonaId };
@@ -1374,7 +1403,7 @@ async function recentStoryForPersona(pKey, limit = 100, maxBudget = 9000, partne
         for (const room of got.postRooms || []) postRooms.push({ ...room, name: ch.name });
         blocks.push(`[Recent chat with ${ch.name}]\n${got.text}`);
     }
-    const text = blocks.join('\n\n').slice(-maxBudget);
+    const text = trimLinesToChars(blocks, maxBudget).join('\n\n');
     return { text, postRooms, count: blocks.length, roomCount: totalRooms };
 }
 
@@ -1979,7 +2008,7 @@ const timelineExcerpt = (p) => postWithQuoteText(p).replace(/\s+/g, ' ').slice(0
 function targetOf(it, tl) {
     const p = it.num >= 1 ? tl[it.num - 1] : null;
     if (!p) return null;
-    if (it.target && keyByHandle(it.target) && keyByHandle(it.target) !== p.by) return null;
+    if (it.target && it.target.toLowerCase() !== who(p.by).handle.toLowerCase()) return null;
     return db.posts.includes(p) ? p : null;   // 그 사이 지워졌으면 취소
 }
 // 이 사람이 이 글에 답글을 달아도 되나: 아는 사이 % / 모르는 사이 % (0이면 안 됨)
@@ -1991,25 +2020,72 @@ function replyChance(k, toKey) {
 const rolled = (pct) => pct > 0 && Math.random() * 100 < pct;
 const repliedTo = (k, postId) => db.posts.some((x) => x.by === k && x.parentId === postId);   // 예약된 답글 포함
 // 형식대로 쓴 글을 항목으로 나눠 읽기
+function cleanPlace(value) {
+    const name = String(value || '').replace(/^\s*📍\s*/, '').trim();
+    if (!name || /^(?:none|null|skip|n\/a|short venue name|없음|""|-)$/i.test(name)
+        || /[<>\[\]\r\n]|https?:\/\/|\d{1,3}\.\d+\s*,\s*-?\d{1,3}\.\d+/i.test(name)) return '';
+    return Array.from(name).slice(0, 60).join('');
+}
+// 각 *** 블록에서만 메타데이터를 읽는다. 잘린 태그는 본문으로 내보내지 않는다.
+function stripPostTags(value, item = null) {
+    const normalized = String(value || '')
+        .replace(/\[\s*(Place|Photo)\s*\]\s*[:：]\s*([^\r\n]*)/gi, '[$1: $2]')
+        .replace(/\[\s*(Place|Photo)\s*[:：]([^\[\]]*)\]/gi, (_, key, text) => '[' + key + ': ' + text.replace(/\s+/g, ' ').trim() + ']');
+    return normalized.replace(/(?:\*\*|__|`)?\[[ \t]*(Place|Photo)[ \t]*[:：][ \t]*([^\]\r\n]*)(\]|$)(?:\*\*|__|`)?/gim,
+        (_, key, raw, closed) => {
+            if (!item || !closed) return '';
+            const text = raw.trim();
+            if (key.toLowerCase() === 'place') {
+                if (!item.place) item.place = cleanPlace(text);
+            } else if (!item.scene && /[a-z]/i.test(text) && !/[<>\[]/.test(text)
+                && !/^(none|null|n\/a|skip|\d+[-–]\d+ english words)$/i.test(text)) {
+                item.scene = text.slice(0, 900);
+            }
+            return '';
+        }).trim();
+}
+function isSkip(text) {
+    return /^[\s\[`*_"'“”]*skip[\s\]`*_"'“”.!…。]*$/i.test(text);
+}
+function replyText(value) {
+    if (typeof value !== 'string') return '';
+    const text = stripPostTags(value).replace(/^@\S+:\s*/, '').trim();
+    return isSkip(text) ? '' : text;
+}
 function parseActivity(raw) {
     const items = [];
     const blocks = String(raw).replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```[a-z]*\n?/gi, '').split(/^\s*(?:\*{3,}|-{3,}|_{3,})\s*$/m);
-    for (const b of blocks) {
-        const lines = b.split('\n').map((l) => l.trim()).filter(Boolean)
+    activity: for (const b of blocks) {
+        const it = { type: 'post', target: '', num: 0, body: [], quote: [], actions: [], link: '' };
+        const lines = stripPostTags(b, it).split('\n').map((l) => l.trim()).filter(Boolean)
             .filter((l) => !/^#{1,6}\s/.test(l))
             .filter((l) => !/^\*\*[^*]+\*\*\s*@\S+/.test(l) && !/^@\S+\s*·/.test(l));   // 머리줄 (**이름** @아이디 · 시간)
         if (!lines.length) continue;
-        const it = { type: 'post', target: '', num: 0, body: [], quote: [], actions: [], link: '' };
-        for (const l of lines) {
+        for (const line of lines) {
+            // 모델이 표시만 굵게 쓰거나 전각 콜론을 쓴 경우에도 본문과 분리한다.
+            const l = line.replace(/^\*\*(\[[^\]]+\])\*\*/, '$1');
+            if (!l) continue;
             let m;
-            if ((m = l.match(/^\[(Reply|Repost|Like)\s*:\s*(?:#(\d+))?\s*@?([^\]\s]*)\s*\]/i))) { it.type = m[1].toLowerCase(); it.num = m[2] ? Number(m[2]) : 0; it.target = m[3]; const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
-            else if ((m = l.match(/^\[Action\s*:\s*([^\]]+)\]$/i))) it.actions.push(m[1].trim());
-            else if ((m = l.match(/^\[Link\s*:\s*([^\]]+)\]$/i))) it.link = m[1].trim();
-            else if ((m = l.match(/^\[Thread\s*:\s*#?(\d+)\s*\]/i))) { it.thread = Number(m[1]); const rest = l.slice(m[0].length).trim(); if (rest) it.body.push(rest); }
+            if ((m = l.match(/^\[\s*(Reply|Repost|Like|Thread)\s*[:：]\s*#?(\d+)(?:(?:\s+@?|@)([\w.]+))?\s*\]/i))) {
+                if (it.type !== 'post' || it.thread || Number(m[2]) < 1) continue activity;
+                if (m[1].toLowerCase() === 'thread') {
+                    if (m[3]) continue activity;
+                    it.thread = Number(m[2]);
+                } else {
+                    it.type = m[1].toLowerCase();
+                    it.num = Number(m[2]);
+                    it.target = m[3] || '';
+                }
+                const rest = l.slice(m[0].length).trim();
+                if (rest) it.body.push(rest);
+            } else if ((m = l.match(/^\[Action\s*[:：]\s*([^\]]+)\]$/i))) it.actions.push(m[1].trim());
+            else if ((m = l.match(/^\[Link\s*[:：]\s*([^\]]+)\]$/i))) it.link = m[1].trim();
+            else if (/^(?:\*\*)?\[\s*(Reply|Repost|Like|Thread|Action|Link)\s*[:：]/i.test(l)) continue activity;
             else if (/^\[Media\s*:/i.test(l)) continue;
             else if (/^>/.test(l)) it.quote.push(l.replace(/^>\s*/, '').replace(/^["“]|["”]$/g, ''));
             else it.body.push(l);
         }
+        if (isSkip(it.body.join(' '))) continue;
         items.push(it);
     }
     return items;
@@ -2044,6 +2120,364 @@ function swExampleBlock(ch, userName) {
     const sample = fill(raw, ch, userName).slice(0, 800);
     if (!sample || rest.includes(sample) || pText.includes(sample)) return '';
     return swRefBlock('examples', `Style reference only. Learn the voice, never copy the dialogue or treat it as past events.\n${sample}`);
+}
+
+// 사진 시험판: 실리 서버에 등록된 NanoGPT 키만 사용한다.
+// 2026-12-28 https://nano-gpt.com/subscription — 구독 포함 ID만 허용 (유사 이름의 유료 파생 모델 제외).
+const includedPhotoModels = new Map([
+    ['z-image-turbo', 'Z Image Turbo'],
+    ['qwen-image', 'Qwen Image'],
+    ['hidream', 'HiDream'],
+    ['chroma', 'Chroma'],
+]);
+const photoJobs = new Map();
+const validPhoto = path => typeof path === 'string' && /^\/user\/images\/Switter\/sw-[a-z0-9]+\.(png|jpg|webp)$/.test(path);
+const photoChance = s => Math.round(clamp(s.photoPct, 0, 100, DEFAULTS.photoPct));
+function autoPhotoChance(s, account) {
+    const cap = photoChance(s);
+    return account?.autoPhotoPct == null ? cap : Math.round(clamp(account.autoPhotoPct, 0, cap, cap));
+}
+function photoModelFor(s, manual, account) {
+    return s.photoEnabled && includedPhotoModels.has(s.photoModel) && (manual || s.photoAuto) && rolled(manual ? photoChance(s) : autoPhotoChance(s, account)) ? s.photoModel : '';
+}
+async function photoRequest(endpoint, body, signal) {
+    const res = await fetch(endpoint, { method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify(body), signal });
+    if (!res.ok) throw Error(endpoint.includes('/upload') ? '사진 파일 저장 실패' : '실리의 NanoGPT 키와 모델, 구독 한도를 확인해 주세요.');
+    return res.json();
+}
+let photoUsage = null, photoUsageBusy = false, photoUsageVersion = 0;
+function photoUsageHtml() {
+    const q = photoUsage;
+    const count = q ? `${q.used} / ${q.limit}장${q.remaining === 0 || q.used >= q.limit ? ' · 소진' : ''}` : photoUsageBusy ? '조회 중…' : '조회 불가';
+    const pct = q ? Math.min(100, q.used * 100 / q.limit) : 0;
+    return `<div class="sw-usage-head"><span>오늘의 이미지 생성</span><span>${count}</span>
+        <button type="button" data-act="photo-refresh" aria-label="오늘의 이미지 생성량 새로고침" ${photoUsageBusy ? 'disabled' : ''}>↻</button></div>
+        <div class="sw-usage-track" role="img" aria-label="${q ? q.remaining + '장 남음' : count}"><div style="width:${pct}%"></div></div>`;
+}
+function paintPhotoUsage() {
+    const box = panel?.querySelector('.sw-photo-usage');
+    if (box) box.innerHTML = photoUsageHtml();
+}
+async function refreshPhotoUsage() {
+    if (!settings().photoEnabled) return;
+    const version = ++photoUsageVersion;
+    photoUsageBusy = true;
+    paintPhotoUsage();
+    try {
+        const { subscription: sub } = await photoRequest('/api/nanogpt/credits', {}, timeoutSignal(15000));
+        const { used, remaining } = sub?.daily_images || {};
+        const limit = sub?.limits?.dailyImages;
+        const usage = sub?.active && Number.isSafeInteger(limit) && limit > 0
+            && Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(remaining) && remaining >= 0
+            ? { used, limit, remaining } : null;
+        if (version === photoUsageVersion) photoUsage = usage;
+        return usage;
+    } catch {
+        if (version === photoUsageVersion) photoUsage = null;
+    } finally {
+        if (version === photoUsageVersion) { photoUsageBusy = false; paintPhotoUsage(); }
+    }
+}
+// 자동 생성 수는 게시물을 지워도 유지한다. 날짜는 기기의 현지 자정에 바뀐다.
+const photoCaps = [1, 5, 10, 15, 20, 30, 50, 75, 100];
+const photoDays = [7, 14, 30, 60, 90, 180, 365, 0];
+function photoDay(now = new Date()) {
+    return [now.getFullYear(), now.getMonth() + 1, now.getDate()].join('-');
+}
+function autoLimit(s) {
+    return photoCaps.includes(s.photoDailyLimit) ? s.photoDailyLimit : DEFAULTS.photoDailyLimit;
+}
+function autoCount(data, day = photoDay()) {
+    return data.photoDaily?.day === day ? Math.max(0, Number(data.photoDaily.count) || 0) : 0;
+}
+async function changeAutoCount(day, delta) {
+    return serial(async () => {
+        const result = await commitChange(current => {
+            if (!current || (delta < 0 && current.photoDaily?.day !== day)) return null;
+            const count = autoCount(current, day);
+            if (delta > 0 && (current.offAt || count >= autoLimit(settings()))) return null;
+            current.photoDaily = { day, count: Math.max(0, count + delta) };
+            return current;
+        });
+        if (result.db) applyServer(result.db);
+        return result.written;
+    });
+}
+function expiredPhotos(posts, days, now = Date.now()) {
+    if (!days || !photoDays.includes(days)) return [];
+    const cutoff = now - days * 86400000;
+    const protectedIds = new Set();
+    const seen = new Set(), shared = new Set();
+    for (const p of posts) {
+        if (p.saved || p.savedBy?.length) protectedIds.add(p.repostOf || p.id);
+        if (p.photo && seen.has(p.photo)) shared.add(p.photo);
+        if (p.photo) seen.add(p.photo);
+    }
+    return posts.filter(p => validPhoto(p.photo) && includedPhotoModels.has(p.photoModel)
+        && !protectedIds.has(p.id) && !p.saved && !p.savedBy?.length && !shared.has(p.photo)
+        && Number.isFinite(p.photoAt) && p.photoAt > 0 && p.photoAt <= cutoff);
+}
+// 삭제할 경로는 글 변경과 함께 저장한다. 서버가 변경을 확인하기 전에는 파일을 지우지 않는다.
+function mergeForSave(before, local, remote) {
+    const merged = merge(before, local, remote);
+    // 다른 기기가 사진을 저장하는 동안 이 기기에서 같은 글을 삭제한 경우도 포함한다.
+    const kept = new Set(merged.posts.map(p => p.photo));
+    const pending = new Set(merged.pendingPhotoDeletes);
+    for (const posts of [local.posts, remote.posts]) {
+        for (const { photo } of posts) if (validPhoto(photo) && !kept.has(photo)) pending.add(photo);
+    }
+    if (pending.size) merged.pendingPhotoDeletes = [...pending];
+    return merged;
+}
+function queuePhotoDelete(path) {
+    if (!validPhoto(path)) return;
+    const pending = db.pendingPhotoDeletes ||= [];
+    if (!pending.includes(path)) pending.push(path);
+}
+function detachPhotos(removed) {
+    for (const p of removed) {
+        photoJobs.get(p.id)?.abort();
+        queuePhotoDelete(p.photo);
+    }
+}
+let deletingPhotos = false;
+async function flushPhotoDeletes() {
+    if (!ready || dirty || deletingPhotos || !db.pendingPhotoDeletes?.length) return;
+    deletingPhotos = true;
+    const done = new Set();
+    try {
+        const current = await store.load(false);
+        if (!current || dirty) return;
+        const pending = new Set(current.pendingPhotoDeletes || []);
+        const used = new Set(current.posts.map(p => p.photo));
+        for (const path of db.pendingPhotoDeletes.slice(0, 25)) {
+            if (dirty || !pending.has(path)) break;
+            if (validPhoto(path) && !used.has(path) && !db.posts.some(p => p.photo === path)) {
+                const res = await fetch('/api/images/delete', {
+                    method: 'POST', headers: ctx().getRequestHeaders(), body: JSON.stringify({ path }),
+                    signal: timeoutSignal(10000),
+                });
+                if (!res.ok && res.status !== 404) throw Error('사진 삭제 실패 ' + res.status);
+            }
+            done.add(path);
+        }
+    } catch (err) {
+        console.warn('[Switter] 다음 점검 때 사진 삭제 재시도', err);
+    } finally {
+        deletingPhotos = false;
+        if (done.size) {
+            db.pendingPhotoDeletes = db.pendingPhotoDeletes.filter(path => !done.has(path));
+            saveDb();
+        }
+    }
+}
+async function unusedPhotos() {
+    if (dirty) await writeDb();
+    const names = await photoRequest('/api/images/list', { folder: 'Switter' }, timeoutSignal(15000));
+    const current = await store.load(false);
+    if (!current || dirty || !Array.isArray(names)) throw Error('사진 목록 확인 실패');
+    const used = new Set([...current.posts, ...db.posts].map(p => p.photo));
+    // 생성 직후 다른 기기에서 저장을 기다리는 사진은 제외한다.
+    return names.filter(name => /^sw-[a-z0-9]{14}\.(png|jpg|webp)$/.test(name)
+        && parseInt(name.slice(3, 11), 36) < Date.now() - 300000)
+        .map(name => '/user/images/Switter/' + name).filter(path => !used.has(path));
+}
+let cleaningPhotos = false, nextPhotoCleanup = 0;
+async function cleanPhotos() {
+    await flushPhotoDeletes();
+    const days = settings().photoRetentionDays;
+    if (!isOn() || !settings().photoEnabled || !days || cleaningPhotos || Date.now() < nextPhotoCleanup) return;
+    cleaningPhotos = true;
+    nextPhotoCleanup = Date.now() + 3600000;
+    try {
+        // 구버전 사진은 실제 생성일이 없으므로 첫 확인일부터 보관한다.
+        let migrated = false;
+        for (const p of db.posts) {
+            if (validPhoto(p.photo) && includedPhotoModels.has(p.photoModel) && !p.photoAt) {
+                p.photoAt = Date.now();
+                migrated = true;
+            }
+        }
+        if (migrated) saveDb();
+        if (dirty) await writeDb();
+        if (dirty || !expiredPhotos(db.posts, days).length) return;
+        await serial(async () => {
+            const current = await store.load(false);
+            if (!current || dirty) return;
+            applyServer(current);
+            const list = expiredPhotos(db.posts, days);
+            for (const p of list.slice(0, 25)) {
+                if (!isOn() || !settings().photoEnabled || settings().photoRetentionDays !== days) break;
+                queuePhotoDelete(p.photo);
+                delete p.photoInfo;
+                delete p.photo;
+                delete p.photoModel;
+                delete p.photoAt;
+            }
+            if (list.length) saveDb();
+            if (list.length > 25) nextPhotoCleanup = 0;
+        });
+        if (dirty) { await writeDb(); render(); }
+    } catch (err) {
+        console.warn('[Switter] 사진 정리 실패', err);
+        nextPhotoCleanup = Date.now() + 300000;
+    } finally { cleaningPhotos = false; }
+}
+function removePostPhoto(id) {
+    const p = db.posts.find(x => x.id === id);
+    if (!p) return false;
+    const path = p.photo;
+    const job = photoJobs.get(p.id);
+    if (job) job.abort();
+    if (!path && !job) return false;
+    delete p.photo;
+    delete p.photoModel;
+    delete p.photoAt;
+    delete p.photoInfo;
+    if (validPhoto(path)) queuePhotoDelete(path);
+    saveDb();
+    void writeDb().then(() => flushPhotoDeletes());
+    return true;
+}
+const checkingMissingPhotos = new Set();
+async function onMediaError(e) {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG' || !img.dataset?.photoErr) return;
+    if (img.classList?.contains('sw-photo')) img.remove();
+    else img.closest?.('.sw-media-grid button')?.remove();
+    const id = img.dataset.photoErr;
+    const p = db.posts.find(x => x.id === id);
+    const path = p?.photo;
+    if (!validPhoto(path) || checkingMissingPhotos.has(path)) return;
+    checkingMissingPhotos.add(path);
+    try {
+        const res = await fetch(path, { method: 'HEAD', cache: 'no-store', signal: timeoutSignal(8000) });
+        if (res.status !== 404) return;
+        let changed = false;
+        for (const post of db.posts) {
+            if (post.photo !== path) continue;
+            delete post.photo;
+            delete post.photoModel;
+            delete post.photoAt;
+            delete post.photoInfo;
+            changed = true;
+        }
+        if (changed) { saveDb(); render(); }
+    } catch { /* 일시적 네트워크 오류에서는 삭제하지 않음 */ }
+    finally { checkingMissingPhotos.delete(path); }
+}
+function photoSettings(s) {
+    const toggle = cell('spark', '#5856d6', '이미지 첨부', `<input type="checkbox" class="sw-switch" data-set="photoEnabled" ${s.photoEnabled ? 'checked' : ''}>`);
+    if (!s.photoEnabled) return group('사진 · NanoGPT Pro', toggle, '실리태번에 NanoGPT API 키와 Pro 구독이 필요하며, 일일 무료 한도 내에서만 생성합니다.');
+    const options = Array.from(includedPhotoModels, ([id, name]) => opt(id, name, s.photoModel)).join('');
+    return group('사진 · NanoGPT Pro', toggle
+        + cell('gear', '#5856d6', '이미지 모델', `<select data-set="photoModel">${options}</select>`)
+        + cell('sliders', '#007aff', '첨부 확률', `<span class="sw-range"><input type="number" min="0" max="100" data-set="photoPct" value="${photoChance(s)}">%</span>`)
+        + cell('clock', '#ff9500', '자동 게시에도 사진 첨부', `<input type="checkbox" class="sw-switch" data-set="photoAuto" ${s.photoAuto ? 'checked' : ''}>`)
+        + cell('cal', '#007aff', '하루 자동 생성 한도', `<select data-set="photoDailyLimit">${photoCaps.map(n => opt(n, n + '장' + (n === 20 ? ' (추천)' : ''), autoLimit(s))).join('')}</select>`, `오늘 자동 생성 ${autoCount(db)}장 · 수동 제외`)
+        + cell('clock', '#34c759', '사진 보관 기간', `<select data-set="photoRetentionDays">${photoDays.map(n => opt(n, n ? n + '일' + (n === 90 ? ' (추천)' : '') : '계속 보관', s.photoRetentionDays)).join('')}</select>`, '기간이 지난 생성 사진 삭제 · 북마크 제외')
+        + `<div class="sw-photo-usage" aria-live="polite">${photoUsageHtml()}</div>`,
+        '실리태번에 NanoGPT API 키와 Pro 구독이 필요하며, 일일 무료 한도 내에서만 생성합니다.');
+}
+function photoRow(p) {
+    if (validPhoto(p.photo)) return `<img class="sw-photo" data-act="photo-view" data-id="${esc(p.id)}" data-photo-err="${esc(p.id)}" loading="lazy" decoding="async" src="${esc(p.photo)}" alt="게시글 사진">`;
+    return photoJobs.has(p.id) ? '<div class="sw-photo-wait">사진 생성 중…</div>' : '';
+}
+function photoFormat(data) {
+    if (data.startsWith('iVBORw0KGgo')) return 'png';
+    if (data.startsWith('/9j/')) return 'jpg';
+    if (data.startsWith('UklGR') && atob(data.slice(0, 16)).slice(8) === 'WEBP') return 'webp';
+    throw Error('사진 형식을 확인할 수 없어요.');
+}
+// NanoGPT /api/models의 지원 규격. Z Image Turbo는 기본 guidance 0에서 네거티브가 무효다.
+const photoSpecs = {
+    'z-image-turbo': { sizes: ['1536*1024', '1024*1536'], negative: false },
+    'qwen-image': { sizes: ['1024x768', '768x1024'], negative: true },
+    hidream: { sizes: ['1168x880', '880x1168'], negative: true },
+    chroma: { sizes: ['1024x768', '768x1024'], negative: false },
+};
+function photoPrompt(scene, hour) {
+    const subject = scene.trim().slice(0, 900).replace(/[.,]+$/, '');
+    const night = /\b(night|nighttime|midnight|after dark|late evening)\b/i.test(subject)
+        || ((hour >= 20 || hour < 6) && !/\b(daytime|daylight|sunlight|sunny|afternoon|noon|morning)\b/i.test(subject));
+    const light = night ? 'at night, low light, unedited, slight grain' : 'natural lighting, unedited';
+    return `Casual iPhone snapshot from a natural distance, ${subject}, ${light}`;
+}
+// 실내에서 창밖을 보는 장면은 실내 구도를 유지한다.
+function outdoorScene(scene) {
+    if (/\b(?:indoors?|inside|kitchen|bedroom|living room|dorm room|through (?:the |a )?window)\b/i.test(scene)) return false;
+    return /\b(?:outdoors?|outside|open air|backyard|front yard|pool(?:side)?|patio|terrace|garden|balcony|deck|beach|sea|ocean|skyline|horizon|cityscape|landscape|mountains?|valley|forest|woods|field|lakes?|river(?:bank)?|coast|pier|park|courtyard|plaza|street[s]?|roads?|alley|sidewalk|pavement|crosswalk|intersection|walkway|highway|parking lot|bus stop|rooftop|trail|campus lawn)\b/i.test(scene)
+        || /야외|수영장|해변|거리에서|뒷마당|산책로|골목|공원|테라스|풍경/.test(scene);
+}
+function photoPayload(model, scene, hour, rng = Math.random) {
+    const { sizes, negative } = photoSpecs[model];
+    const resolution = sizes[outdoorScene(scene) || rng() < 0.5 ? 0 : 1];
+    const [width, height] = resolution.split(/[x*]/).map(Number);
+    return {
+        model, prompt: photoPrompt(scene, hour), width, height, resolution, nImages: 1,
+        ...(negative ? { negative_prompt: 'close-up, macro, centered subject, zoom, isolated object, product photo, food photography, cinematic, bokeh, studio lighting, HDR, portrait, selfie, close-up person, detailed face, looking at camera' } : {}),
+    };
+}
+// 같은 브라우저에서는 마지막 한 장을 두 요청이 함께 쓰지 않도록 조회와 생성을 직렬화한다.
+let photoQueue = Promise.resolve();
+function queuePhoto(task, signal) {
+    if (globalThis.navigator?.locks?.request) return navigator.locks.request('switter-nanogpt-photo', { signal }, task);
+    const pending = photoQueue.then(task);
+    photoQueue = pending.catch(() => {});
+    return pending;
+}
+async function attachPhoto(p, model, scene, automatic = false) {
+    if (!settings().photoEnabled || !scene?.trim() || !includedPhotoModels.has(model) || !isOn() || photoJobs.has(p.id) || p.photo || !db.posts.includes(p)) return;
+    const ctrl = new AbortController(), version = gen;
+    const active = () => isOn() && settings().photoEnabled && (!automatic || settings().photoAuto)
+        && version === gen && db.posts.includes(p) && !p.photo && !ctrl.signal.aborted;
+    photoJobs.set(p.id, ctrl);
+    const timer = setTimeout(() => ctrl.abort(), 180000);
+    render();
+    try {
+        const payload = photoPayload(model, scene, accountHour(db.accounts[p.by], p.at));
+        const result = await queuePhoto(async () => {
+            if (!active()) return;
+            if (automatic && autoCount(db) >= autoLimit(settings())) return;
+            const quota = await refreshPhotoUsage();
+            if (!active()) return;
+            if (!quota || quota.remaining < 1 || quota.used >= quota.limit) {
+                if (!automatic) toast(quota ? '오늘의 이미지 한도를 모두 사용했어요.' : '잔여량을 확인할 수 없어 사진을 건너뛰었어요.');
+                return;
+            }
+            const day = photoDay();
+            if (automatic && !await changeAutoCount(day, 1)) return;
+            let data;
+            try {
+                if (!active()) return;
+                data = await photoRequest('/api/sd/nanogpt/generate', payload, ctrl.signal);
+            } finally {
+                if (automatic && !data?.image) await changeAutoCount(day, -1);
+            }
+            if (settings().photoEnabled) await refreshPhotoUsage();
+            return data;
+        }, ctrl.signal);
+        if (!result || !active()) return;
+        const image = String(result.image || '').replace(/^data:image\/[^;]+;base64,/, '');
+        const format = photoFormat(image);
+        const { path } = await photoRequest('/api/images/upload', {
+            image, format, ch_name: 'Switter', filename: 'sw-' + uid(),
+        }, timeoutSignal(30000)); // 취소된 작업도 업로드 결과를 받아 파일을 회수한다.
+        if (!validPhoto(path)) throw Error('저장된 사진 경로를 확인할 수 없어요.');
+        if (!active()) { queuePhotoDelete(path); saveDb(); return; }
+        p.photo = path;
+        p.photoModel = model;
+        p.photoInfo = { scene: scene.trim().slice(0, 900), prompt: payload.prompt,
+            negative: payload.negative_prompt || '', width: payload.width, height: payload.height };
+        p.photoAt = Date.now();
+        saveDb();
+    } catch (e) {
+        if (settings().photoEnabled && isOn() && version === gen && db.posts.includes(p)) toast('사진 실패 · ' + (ctrl.signal.aborted ? '시간 초과' : e.message) + ' · 글은 유지돼요.');
+    } finally {
+        clearTimeout(timer);
+        photoJobs.delete(p.id);
+        render();
+    }
 }
 
 async function draft(key, force = false, job = null) {
@@ -2104,12 +2538,16 @@ async function draft(key, force = false, job = null) {
     if (job?.ctrl.signal.aborted) throw new DOMException('취소했어요', 'AbortError');
     const lenPlan = pickPostLengthPlan(key, a);
     const fillAll = (t) => t.replace(/\{\{char\}\}/g, ch.name).replace(/\{\{user\}\}/g, U).replace(/\{\{handle\}\}/g, a.handle);
+    const skipRule = 'If nothing feels worth sharing right now, output only SKIP with no other text or metadata. Otherwise follow the activity format.';
     const sys = [
         fillAll(settings().postPrompt || DEFAULT_POST_PROMPT),
         SW_BOUNDARY,
-        swBlock('rules', fillAll(APP_RULES).replace('{{clock}}', localTime(a, { hour: '2-digit', minute: '2-digit', hour12: false }))),
+        swBlock('rules', fillAll(force ? APP_RULES : APP_RULES.replace('# Format', '# Format\n' + skipRule)).replace('{{clock}}', localTime(a, { hour: '2-digit', minute: '2-digit', hour12: false }))),
     ].join('\n\n');
+    const photoModel = !force && autoCount(db) >= autoLimit(settings()) ? '' : photoModelFor(settings(), force, a);
     const rulesLines = [
+        !force && '- Decide whether to skip first. All remaining instructions apply only if you choose to be active.',
+        photoModel && '- Write ONE original post only. Before private metadata, add a separate line [Photo: 14-26 English words]. Start with the surrounding space from a natural viewpoint. Photograph the moment: the post’s topic can be a minor detail or absent. Favor scenery and everyday surroundings over product shots or close-ups of food, bottles and drinks. Let furnishings, wear and tidiness subtly reflect the poster’s lifestyle. Avoid landmarks and signature props. Distant blurred silhouettes or backs of passersby are fine in public places, but no identifiable faces, portraits, main-subject people, names, proper nouns, private details or style tags.',
         fillAll(FINAL_CHECK)
             .replace('{{timeline}}', `${settings().timeMode === 'me' ? 'Current date and time' : `Current date and time where ${ch.name} lives`}: ${localTime(a, FULL_TIME)}.`)
             .replace('{{lang}}', `Write in ${langOf(key)}.`),
@@ -2148,6 +2586,7 @@ async function draft(key, force = false, job = null) {
     const raw = await llm(sys, userBlocks, 900, 0.95, { signal: job?.ctrl.signal });
     if (!alive()) return null;   // 그 사이 취소했거나, 팔로우를 끊었거나, 글을 다 지웠거나, 껐음
     const output = splitPostNote(raw);
+    let photoPost, scene;
     const items = parseActivity(output.text).slice(0, 3);
     const made = [], likes = [];
     const has = (f) => db.posts.some(f) || made.some(f);
@@ -2183,7 +2622,12 @@ async function draft(key, force = false, job = null) {
         }
         if (!body) continue;
         const prev = it.thread && mine[it.thread - 1];
-        made.push({ id: uid(), by: key, text: body, ko: '', link: it.link.slice(0, 200), at: (t += 1000), likes: Math.round((a.followers || 100) * rand(0.01, 0.08)), ...(prev ? { threadId: threadOf(prev) } : {}) });
+        if (it.thread && (!prev || !db.posts.includes(prev))) continue;
+        made.push({ id: uid(), by: key, text: body, ko: '', link: it.link.slice(0, 200), ...(it.place ? { place: it.place } : {}), at: (t += 1000), likes: Math.round((a.followers || 100) * rand(0.01, 0.08)), ...(prev ? { threadId: threadOf(prev) } : {}) });
+        if (photoModel && it.scene && !photoPost) {
+            photoPost = made[made.length - 1];
+            scene = it.scene;
+        }
     }
     if (!made.length && !likes.length && bio == null) return null;
     await translate(made.filter((p) => p.text), job?.ctrl.signal);
@@ -2213,6 +2657,7 @@ async function draft(key, force = false, job = null) {
     render();
     checkNotes();
     for (const p of made) if (!p.parentId && p.text) planReplies(p).catch((e) => console.warn('[Switter] 답글 실패', e));
+    if (photoModel && photoPost && scene) void attachPhoto(photoPost, photoModel, scene, !force);
     return made[0] || { id: '' };
 }
 
@@ -2309,14 +2754,14 @@ async function makeReplies(post) {
     const take = (j, allowed) => {
         const mine = [], byIdx = [];
         for (const r of (Array.isArray(j.replies) ? j.replies : [])) {
-            const by = keyByHandle(r.by);
-            const text = String(r.text || '').trim().replace(/^["“]|["”]$/g, '');
+            const by = keyByHandle(r?.by);
+            const text = replyText(r?.text).replace(/^["“]|["”]$/g, '');
             let m = null;
             if (by && text && allowed.includes(by)) {
                 try { swCheckGeneratedText(text); } catch { byIdx.push(null); continue; }
                 if (by === post.by) {
                     const to = Number(r.to) >= 1 ? byIdx[Number(r.to) - 1] : null;   // "to" = 몇 번째 답글에 (1부터)
-                    const target = to && to.by !== post.by && backTo.includes(to.by) ? to : mine.find((x) => x.by !== post.by && backTo.includes(x.by) && !mine.some((y) => y.parentId === x.id));
+                    const target = to && to.by !== post.by && backTo.includes(to.by) ? to : null;
                     if (target && !mine.some((y) => y.by === post.by && y.parentId === target.id)) m = { by, text, parentId: target.id, after: target };
                 } else if (!mine.some((y) => y.by === by) && !out.some((y) => y.by === by)) m = { by, text, parentId: post.id };   // 한 사람 한 번
             }
@@ -2349,8 +2794,8 @@ async function makeReplies(post) {
             const u2 = [swRefBlock('participants', pBack), swRefBlock('thread', postPart)];
             const j2 = await askJSON(`Write the poster's replies back to these strangers on a short-post app (like Twitter). ${PERSPECTIVE} ${REPLY_BACK_TIME} For each reply, the poster decides whether and how they would naturally answer, true to their personality. Strangers only know each other through publicly available information. In the poster's language, under 280 characters. ${SW_REPLY_EMOJI_RULE} Leave out anyone they wouldn't answer.\n- Current date and time: ${timeStr}.\n- ${SW_REPLY_FLOW_RULE}${backsB.length > 1 ? `\n- ${SW_REPLY_VARIETY_RULE}` : ''}\n${SW_BOUNDARY}\nAnswer with JSON only: {"replies":[{"by":"${poster.handle}","to":1,"text":""}]}`, u2, 600, 0.85, 'replies').catch(() => ({}));
             for (const r of (Array.isArray(j2.replies) ? j2.replies : [])) {
-                const tgt = backsB[Number(r.to) - 1];
-                const text = String(r.text || '').trim();
+                const tgt = backsB[Number(r?.to) - 1];
+                const text = replyText(r?.text);
                 if (!tgt || !text || out.some((y) => y.by === post.by && y.parentId === tgt.id)) continue;
                 try { swCheckGeneratedText(text); } catch { continue; }
                 out.push({ id: uid(), by: post.by, text, parentId: tgt.id, after: tgt });
@@ -2437,7 +2882,7 @@ async function directReply(asKey, targetId, text) {
         pp.persona && swRefBlock('voice', pp.persona),
         swRefBlock('thread', [laterOwnPosts(target).trim(), threadTxt].filter(Boolean).join('\n\n')),
     ].filter(Boolean);
-    const reply = String(await llm(sys, userBlocks, 300, 0.85)).replace(/^["“]|["”]$/g, '').replace(/^@\S+:\s*/, '').trim();
+    const reply = replyText(await llm(sys, userBlocks, 300, 0.85)).replace(/^["“]|["”]$/g, '').replace(/^@\S+:\s*/, '').trim();
     if (!reply || /^[-–—.]+$/.test(reply) || reply.length > 400) return;
     swCheckGeneratedText(reply);
     const r = { id: uid(), by: target.by, text: reply, ko: '', at: scheduleAtActive(target.by, Date.now(), 2, 12), parentId: mine.id, rootId, likes: Math.round(rand(0, 5)) };
@@ -2464,6 +2909,7 @@ function removePost(id) {
     const kill = new Set([id]);
     let grew = true;
     while (grew) { grew = false; for (const p of db.posts) if ((p.parentId && kill.has(p.parentId) || p.repostOf && kill.has(p.repostOf) && !p.text) && !kill.has(p.id)) { kill.add(p.id); grew = true; } }
+    detachPhotos(db.posts.filter(p => kill.has(p.id)));
     db.posts = db.posts.filter((p) => !kill.has(p.id));
     saveDb();
 }
@@ -2594,7 +3040,7 @@ function setEnabled(v) {
     if (was === v) return;
     const now = Date.now();
     if (!v) {
-        db.offAt = now; gen++;
+        db.offAt = now; gen++; for (const ctrl of photoJobs.values()) ctrl.abort();
         for (const j of drafting.values()) j.ctrl.abort();
         drafting.clear();
     } else {
@@ -2716,7 +3162,7 @@ function agoKo(t) {
 // 꺼 둔 동안에는 예약된 캐릭터 글·답글이 공개되지 않음 (다시 켜면 그만큼 미뤄짐)
 const visible = (p) => p.at <= Date.now() && !(db.offAt && p.by !== 'me' && !p.manual && p.at > db.offAt);
 const repliesUnder = (id) => db.posts.filter((p) => p.rootId === id && visible(p));
-const av = (key, size, link = true) => `<img class="sw-av" style="width:${size}px;height:${size}px" src="${esc(avatarUrl(key))}" ${link ? `data-profile="${esc(key)}"` : ''} onerror="this.classList.add('none')">`;
+const av = (key, size, link = true) => `<img class="sw-av" loading="lazy" decoding="async" style="width:${size}px;height:${size}px" src="${esc(avatarUrl(key))}" ${link ? `data-profile="${esc(key)}"` : ''} onerror="this.classList.add('none')">`;
 
 let savedBgScroll = null;
 let composing = false;
@@ -2729,6 +3175,7 @@ async function openPanel() {
         panel.id = 'switter-panel';
         document.body.appendChild(panel);
         panel.addEventListener('click', onClick);
+        panel.addEventListener('error', onMediaError, true);
         panel.addEventListener('scroll', onScroll, true);
         panel.addEventListener('compositionstart', () => { composing = true; });
         panel.addEventListener('compositionend', () => { composing = false; if (renderLater && !typingNow()) render(); });
@@ -2802,12 +3249,16 @@ function onScroll(e) {
 }
 
 // ── 글 한 줄 (피드·프로필·스레드 공통) ──
+function placeRow(p) {
+    return p.place ? `<div class="sw-place">${ic('pin')}<span>${esc(p.place)}</span></div>` : '';
+}
 function quoteCard(p) {
     if (!p) return '<div class="sw-quote gone">지워진 게시물이에요</div>';
     const w = who(p.by);
     return `<div class="sw-quote" data-open="${esc(p.rootId || p.id)}" ${p.parentId ? `data-focus="${esc(p.id)}"` : ''}>
         <div class="sw-name small">${av(p.by, 18, false)}<b>${esc(w.name)}</b>${pBadge(p.by)}<span class="sw-h">@${esc(w.handle)} · ${agoKo(p.at)}</span></div>
         <div class="sw-text small">${esc(p.text)}</div>
+        ${placeRow(p)}
         ${p.ko && settings().showKo ? `<div class="sw-ko small">${esc(p.ko)}</div>` : ''}
     </div>`;
 }
@@ -2872,7 +3323,9 @@ function postRow(p0, { inThread = false, lineBelow = false, detail = false, inPr
         ${top}
         <div class="sw-dhead">${av(p.by, 40)}<div class="sw-dwho"><span class="sw-dname" data-profile="${esc(p.by)}"><b>${esc(w.name)}</b>${pBadge(p.by)}</span><span class="sw-h">@${esc(w.handle)}</span></div><span class="sw-more" data-del="${esc(plainRt ? p0.id : p.id)}">${ic('more')}</span></div>
         ${p.text ? `<div class="sw-text">${glueEnd(p.text)}</div>` : ''}
+        ${placeRow(p)}
         ${translationRow(p, s)}
+        ${photoRow(p)}
         ${p.link ? `<div class="sw-link">${ic('link')}<span>${esc(p.link)}</span></div>` : ''}
         ${p.repostOf ? quoteCard(db.posts.find((x) => x.id === p.repostOf)) : ''}
         <div class="sw-full">${fullTime(p.at)}</div>
@@ -2888,7 +3341,9 @@ function postRow(p0, { inThread = false, lineBelow = false, detail = false, inPr
         <div class="sw-main${lineBelow ? ' gap' : ''}">
             <div class="sw-name"><b data-profile="${esc(p.by)}">${esc(w.name)}</b>${pBadge(p.by)}<span class="sw-h">@${esc(w.handle)}</span><span class="sw-t">· ${agoKo(p.at)}</span><span class="sw-more" data-del="${esc(plainRt ? p0.id : p.id)}">${ic('more')}</span></div>
             ${p.text ? `<div class="sw-text">${inThread ? glueEnd(p.text) : esc(p.text)}</div>` : ''}
+            ${placeRow(p)}
             ${translationRow(p, s)}
+            ${photoRow(p)}
             ${p.link ? `<div class="sw-link">${ic('link')}<span>${esc(p.link)}</span></div>` : ''}
             ${p.repostOf ? quoteCard(db.posts.find((x) => x.id === p.repostOf)) : ''}
             ${acts}
@@ -2996,6 +3451,15 @@ function threadPage(id) {
         </div>`;
 }
 
+function profileMedia(posts) {
+    const media = posts.filter(p => validPhoto(p.photo));
+    if (!media.length) return '<div class="sw-empty small">아직 올린 사진이 없어요.</div>';
+    const limit = top_().limit || PAGE;
+    const tiles = media.slice(0, limit).map(p =>
+        `<button type="button" data-open="${esc(p.id)}" data-anchor="${esc(p.id)}" aria-label="${esc(p.text?.slice(0, 70) || '사진 게시물')}"><img src="${esc(p.photo)}" data-photo-err="${esc(p.id)}" loading="lazy" decoding="async" alt=""></button>`);
+    return `<div class="sw-media-grid">${tiles.join('')}</div>` +
+        (media.length > limit ? '<div class="sw-loadmore"><span class="sw-spin"></span></div>' : '');
+}
 function profilePage(key) {
     const me = activeKey();
     const isActive = key === me;
@@ -3008,6 +3472,7 @@ function profilePage(key) {
     const tab = top_().tab || 'posts';
     const desc = (arr) => arr.sort((x, y) => y.at - x.at);
     const body = tab === 'replies' ? listOf(desc(db.posts.filter((p) => p.by === key && p.parentId && visible(p))), replyItem, '아직 단 답글이 없어요.')
+        : tab === 'media' ? profileMedia(own)
         : tab === 'likes' ? listOf(desc(db.posts.filter((p) => !p.parentId && visible(p) && isLikedBy(p, key))), (p) => postRow(p, { inProfile: true }), '좋아요한 글이 없어요.')
         : tab === 'saved' ? listOf(desc(db.posts.filter((p) => isSavedBy(p, key) && visible(p))), (p) => (p.parentId ? replyItem(p) : postRow(p, { inProfile: true })), '북마크한 글이 없어요.')
         : listOf(own, (p) => postRow(p, { inProfile: true }), a || key === 'me' ? '아직 올린 글이 없어요.' : '팔로우하면 그때부터 글을 올려요.');
@@ -3040,7 +3505,7 @@ function profilePage(key) {
                 ${a ? `<div class="sw-stats"><span><b>${count(a.followers)}</b> 팔로워</span></div>` : ''}
                 ${a && !ent ? `<div class="sw-meta">${isP ? '실리에서 지워진 페르소나입니다. 기존 글은 유지됩니다.' : '실리에서 카드가 지워진 캐릭터입니다. 기존 글은 유지됩니다.'}</div>` : ''}
             </div>
-            ${tabsBar([['posts', '게시물'], ['replies', '답글'], ['likes', '좋아요'], ...(isActive || key === 'me' ? [['saved', '북마크']] : [])])}
+            ${tabsBar([['posts', '게시물'], ['replies', '답글'], ['media', '미디어'], ['likes', '좋아요'], ...(isActive || key === 'me' ? [['saved', '북마크']] : [])])}
             ${body}
         </div>`;
 }
@@ -3056,7 +3521,7 @@ function findPage() {
         return `${navbar('검색')}
             <div class="sw-searchbar">${ic('search')}<input id="sw-q" placeholder="${tab === 'reply' ? '답글' : '게시글'} 검색 (원문·번역)" value="${esc(view.q || '')}"></div>
             ${tabsBar(FIND_TABS)}
-            <div class="sw-scroll">${q ? listOf(list, tab === 'reply' ? replyItem : (p) => postRow(p), '검색 결과가 없습니다.') : '<div class="sw-empty small">검색어를 입력합니다.</div>'}</div>`;
+            <div class="sw-scroll">${q ? listOf(list, tab === 'reply' ? replyItem : (p) => postRow(p), '검색 결과가 없습니다.') : '<div class="sw-empty small">검색어를 입력해 주세요.</div>'}</div>`;
     }
     const q = (view.q || '').toLowerCase();
     const hs = Object.keys(db.accounts).map((k) => String(db.accounts[k].handle || '').toLowerCase());
@@ -3125,7 +3590,6 @@ function settingsPage() {
     const open = view.openSec || (view.openSec = { notify: false, prompt: false, adv: false });
     return `${navbar('설정')}
         <div class="sw-scroll sw-grouped">
-            ${skipped ? group('', `<div class="sw-cell link" data-act="restore-legacy">${sq('doc', '#007aff')}<span class="sw-cl"><span class="sw-lt">기존 브라우저 자료 가져오기</span></span>${ic('chev', 'chev')}</div>`) : ''}
             ${group('', cell('power', s.enabled !== false ? '#34c759' : '#8e8e93', 'Switter 활성화', `<input type="checkbox" class="sw-switch" data-set="enabled" ${s.enabled !== false ? 'checked' : ''}>`), '끄면 모든 자동 활동·알림·AI 요청이 멈추며, 다시 켜도 밀린 글은 몰리지 않습니다.')}
             ${group('AI 및 번역',
                 cell('plug', '#5856d6', '글 생성 모델', `<select data-set="profile">${opt('', '현재 연결', s.profile)}${profiles.map((p) => opt(p.id, p.name, s.profile)).join('')}</select>`)
@@ -3134,36 +3598,39 @@ function settingsPage() {
                 + (s.translate ? subCell('plug', '#5ac8fa', '번역 모델', `<select data-set="translationProfile">${opt('', '글 생성 모델과 동일', s.translationProfile)}${s.translationProfile && !profiles.some((p) => p.id === s.translationProfile) ? opt(s.translationProfile, '프로필 다시 선택', s.translationProfile) : ''}${profiles.map((p) => opt(p.id, p.name, s.translationProfile)).join('')}</select>`)
                     + subCell('eye', '#64d2ff', '번역 표시', tog('showKo')) : ''),
                 '실리 연결 프로필을 사용하며, 번역에는 원문과 지시만 전송합니다.')}
-            ${group('자동 활동',
-                cell('plane', '#007aff', '자동 게시', tog('auto'), '실리가 켜져 있을 때 동작')
-                + cell('clock', '#ff9500', '기본 활동 시간', `<span class="sw-range" title="내 기기 시각 기준"><input type="number" min="0" max="23" data-set="activeStart" value="${s.activeStart}">~<input type="number" min="1" max="24" data-set="activeEnd" value="${s.activeEnd}">시</span>`)
-                + cell('clock', '#ff9f0a', '글 속 시각', `<select data-set="timeMode">${opt('char', '캐릭터 현지', s.timeMode)}${opt('me', '내 기기 시각', s.timeMode)}</select>`),
-                '활동 시간은 내 기기 기준(자정 넘김 가능), 글 속 시각은 작성 시점 기준입니다.')}
-            ${group('본편 참고',
-                cell('bubbles', '#34c759', '캐릭터 최근 대화', `<span class="sw-unit"><input type="number" min="0" max="100" data-set="memoryMsgs" value="${s.memoryMsgs}">개</span>`, '0이면 참고 안 함')
-                + cell('book', '#a2845e', '캐릭터 로어북', tog('lore'), '연결 로어북의 상시·키워드 항목')
-                + (s.lore ? subCell('spark', '#af52de', '로어북 랜덤 참고', tog('randomLore'), '연결 로어북 항목 1개를 배경 글감으로 가끔 참고') : ''),
-                '캐릭터의 {{user}}는 계정 설정 → 실리 연결 → 현재 페르소나 순으로 적용됩니다.')}
-            ${group('알림',
-                cell('bell', '#ff3b30', '알림 받기', tog('notify'), '창이 닫혀 있을 때 상단에 표시')
-                + (s.notify ? `<div class="sw-cell link" data-act="sec-toggle" data-sec="notify">${sq('sliders', '#ff9500')}<span class="sw-cl"><span class="sw-lt">알림 종류</span></span><span class="sw-val">${notifyCount}개</span>${ic('chev', 'chev' + (open.notify ? ' open' : ''))}</div>`
-                    + (open.notify ? notifyKeys.map(([k, icon, color, label]) => subCell(icon, color, label, tog(k))).join('') : '') : ''),
-                '알림을 누르면 닫힙니다.')}
-            ${group('화면',
-                cell('moon', '#1c1c1e', '테마', `<select data-set="theme">${opt('auto', '시스템 설정', s.theme)}${opt('light', '밝게', s.theme)}${opt('dark', '어둡게', s.theme)}</select>`)
-                + `<div class="sw-cell">${sq('textformat', '#007aff')}<span class="sw-cl"><span class="sw-lt">글씨 크기</span></span><span class="sw-step"><span data-fontstep="-1">−</span><b data-fontstep="0" title="기본값으로 되돌리기">${(() => { const o = Math.max(-4, Math.min(4, Math.round(Number(s.textSizeOffset) || 0))); return o === 0 ? '기본' : o > 0 ? `+${o}` : `${o}`; })()}</b><span data-fontstep="1">+</span></span></div>`,
-                '실리태번의 글씨 크기를 기준으로 조절합니다.')}
             ${group('',
                 `<div class="sw-cell link" data-act="sec-toggle" data-sec="prompt">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">프롬프트</span></span>${ic('chev', 'chev' + (open.prompt ? ' open' : ''))}</div>`
                 + (open.prompt ? `<div class="sw-cell link subcell" data-go="prompt" data-key="post">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">글 프롬프트</span></span><span class="sw-val">${s.postPrompt ? '수정됨' : '기본'}</span>${ic('chev', 'chev')}</div>`
                     + `<div class="sw-cell link subcell" data-go="prompt" data-key="tr">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">번역 프롬프트</span></span><span class="sw-val">${s.trPrompt ? '수정됨' : '기본'}</span>${ic('chev', 'chev')}</div>`
                     + `<div class="sw-cell link subcell" data-go="inject">${sq('doc', '#5856d6')}<span class="sw-cl"><span class="sw-lt">시스템 프롬프트 추가</span></span><span class="sw-val">${injOn ? `${injOn}개` : '없음'}</span>${ic('chev', 'chev')}</div>` : ''))}
+            ${group('자동 활동',
+                cell('plane', '#007aff', '자동 게시', tog('auto'), '실리가 켜져 있을 때 동작')
+                + cell('clock', '#ff9500', '기본 활동 시간', `<span class="sw-range" title="내 기기 시각 기준"><input type="number" min="0" max="23" data-set="activeStart" value="${s.activeStart}">~<input type="number" min="1" max="24" data-set="activeEnd" value="${s.activeEnd}">시</span>`)
+                + cell('clock', '#ff9f0a', '글 속 시각', `<select data-set="timeMode">${opt('char', '캐릭터 현지', s.timeMode)}${opt('me', '내 기기 시각', s.timeMode)}</select>`),
+                '활동 시간은 내 기기 기준(자정 넘김 가능), 글 속 시각은 작성 시점 기준입니다.')}
+            ${group('알림',
+                cell('bell', '#ff3b30', '알림 받기', tog('notify'), '창이 닫혀 있을 때 상단에 표시')
+                + (s.notify ? `<div class="sw-cell link" data-act="sec-toggle" data-sec="notify">${sq('sliders', '#ff9500')}<span class="sw-cl"><span class="sw-lt">알림 종류</span></span><span class="sw-val">${notifyCount}개</span>${ic('chev', 'chev' + (open.notify ? ' open' : ''))}</div>`
+                    + (open.notify ? notifyKeys.map(([k, icon, color, label]) => subCell(icon, color, label, tog(k))).join('') : '') : ''),
+                '알림을 누르면 닫힙니다.')}
+            ${group('본편 참고',
+                cell('bubbles', '#34c759', '캐릭터 최근 대화', `<span class="sw-unit"><input type="number" min="0" max="100" data-set="memoryMsgs" value="${s.memoryMsgs}">개</span>`, '0이면 참고 안 함')
+                + cell('book', '#a2845e', '캐릭터 로어북', tog('lore'), '연결 로어북의 상시·키워드 항목')
+                + (s.lore ? subCell('spark', '#af52de', '로어북 랜덤 참고', tog('randomLore'), '연결 로어북 항목 1개를 배경 글감으로 가끔 참고') : ''),
+                '캐릭터의 {{user}}는 계정 설정 → 실리 연결 → 현재 페르소나 순으로 적용됩니다.')}
+            ${photoSettings(s)}
+            ${group('화면',
+                cell('moon', '#1c1c1e', '테마', `<select data-set="theme">${opt('auto', '시스템 설정', s.theme)}${opt('light', '밝게', s.theme)}${opt('dark', '어둡게', s.theme)}</select>`)
+                + `<div class="sw-cell">${sq('textformat', '#007aff')}<span class="sw-cl"><span class="sw-lt">글씨 크기</span></span><span class="sw-step"><span data-fontstep="-1">−</span><b data-fontstep="0" title="기본값으로 되돌리기">${(() => { const o = Math.max(-4, Math.min(4, Math.round(Number(s.textSizeOffset) || 0))); return o === 0 ? '기본' : o > 0 ? `+${o}` : `${o}`; })()}</b><span data-fontstep="1">+</span></span></div>`,
+                '실리태번의 글씨 크기를 기준으로 조절합니다.')}
             ${group('',
                 `<div class="sw-cell link" data-act="sec-toggle" data-sec="adv">${sq('gear', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">고급 설정</span></span>${ic('chev', 'chev' + (open.adv ? ' open' : ''))}</div>`
                 + (open.adv ? subCell('gear', '#8e8e93', '디버그 모드', tog('debug'), '실패 시 오류 기록에 저장')
                     + `<div class="sw-cell link subcell" data-go="debug">${sq('doc', '#8e8e93')}<span class="sw-cl"><span class="sw-lt">오류 기록</span></span><span class="sw-val">${debugLog.length ? `${debugLog.length}개` : '없음'}</span>${ic('chev', 'chev')}</div>`
+                    + `<div class="sw-cell link subcell" data-act="unused-photos">${sq('trash', '#ff3b30')}<span class="sw-cl"><span class="sw-lt">미사용 사진 확인</span></span></div>`
                     + `<div class="sw-cell link subcell danger" data-act="wipe">${sq('trash', '#ff3b30')}<span class="sw-cl"><span class="sw-lt">글 모두 지우기</span></span></div>` : ''),
                 'Switter 글은 본편 프롬프트에 포함되지 않습니다.')}
+            ${skipped ? group('', `<div class="sw-cell link" data-act="restore-legacy">${sq('doc', '#007aff')}<span class="sw-cl"><span class="sw-lt">기존 브라우저 자료 가져오기</span></span>${ic('chev', 'chev')}</div>`) : ''}
         </div>`;
 }
 // 카드가 어떻게 나뉘어 들어가는지 보기 (캐릭터·페르소나 공통, 읽기 전용) — 배경은 앞, 성격·말투는 맨 아래
@@ -3337,6 +3804,10 @@ function editSheet(k) {
     const accLangOpts = opt('', `기본 설정 (${defLangKo})`, a.lang || '') + Object.entries(LANGS).filter(([v]) => v).map(([v, tx]) => opt(v, tx, a.lang || '')).join('');
     const hrs = accountHours(a, s);
     const autoOn = accAllows(k, 'auto');
+    const cap = photoChance(s);
+    const pct = a.autoPhotoPct == null ? '' : autoPhotoChance(s, a);
+    const photoOpts = opt('', `전체 설정 (${cap}%)`, pct)
+        + Array.from({ length: cap + 1 }, (_, n) => opt(n, n + '%', pct)).join('');
     const replyOn = accAllows(k, 'autoReply');
     const storyCands = isP ? personaStoryCandidates(k) : [];
     const selectedStory = isP ? (Array.isArray(a.storyChars) ? a.storyChars : []).filter((ck) => charByKey(ck)) : [];
@@ -3369,6 +3840,7 @@ function editSheet(k) {
             + (autoOn
                 ? `<div class="sw-cell subcell">${sq('cal', '#ff3b30')}<span class="sw-cl"><span class="sw-lt">하루 글 수</span></span><span class="sw-step"><span data-step="-0.5">−</span><b>${a.perDay ? `${a.perDay}개` : '안 올림'}</b><span data-step="0.5">+</span></span></div>`
                     + (a.perDayRec != null && a.perDayRec !== a.perDay ? `<div class="sw-cell link sub" data-act="use-rec">성격 추천: 하루 ${a.perDayRec}개</div>` : '')
+                    + (s.photoEnabled ? subCell('spark', '#5856d6', '자동 사진 확률', `<select data-acc="${esc(k)}" data-field="autoPhotoPct">${photoOpts}</select>`, s.photoAuto ? `최대 ${cap}%` : '전체 설정에서 자동 사진 첨부 꺼짐') : '')
                     + subCell('clock', '#ff9500', '활동 시간', `<select data-actmode="${esc(k)}">${opt('global', `전체 설정 (${pad2(s.activeStart)}~${pad2(s.activeEnd)}시)`, hrs.custom ? 'custom' : 'global')}${opt('custom', '개별 설정', hrs.custom ? 'custom' : 'global')}</select>`)
                     + (hrs.custom ? subCell('clock', '#ff9f0a', '개별 시간', `<span class="sw-range"><input type="number" min="0" max="23" data-acc="${esc(k)}" data-field="activeStart" value="${esc(a.activeStart ?? s.activeStart)}">~<input type="number" min="1" max="24" data-acc="${esc(k)}" data-field="activeEnd" value="${esc(a.activeEnd ?? s.activeEnd)}">시</span>`) : '')
                 : '')
@@ -3451,12 +3923,49 @@ function sheetHtml() {
             <div class="sw-gi" data-act="sheet-close"><span style="color:var(--sub);margin:0 auto;font-weight:600">취소</span></div>`;
         return glassWrap('center', enter, body);
     }
+    if (sh.t === 'unused-photos') {
+        return glassWrap('center', enter, `<div class="sw-gtitle"><b>미사용 사진 · ${sh.paths.length}장</b></div>
+            <div class="sw-photo-field">현재 글에 연결되지 않은 사진입니다. 삭제할 사진만 선택하세요.</div>
+            <div class="sw-media-grid">${sh.paths.map((path,i) => `<button type="button" data-act="pick-unused" data-index="${i}" aria-pressed="false" aria-label="사진 ${i+1}"><img loading="lazy" src="${esc(path)}" alt=""></button>`).join('')}</div>
+            <div class="sw-gfoot"><span data-act="sheet-close">취소</span><span data-act="delete-unused">선택 삭제</span></div>`);
+    }
+    if (sh.t === 'photo-info') {
+        const p = db.posts.find(x => x.id === sh.id);
+        if (!p || !validPhoto(p.photo)) { view.sheet = null; return ''; }
+        const info = p.photoInfo;
+        const model = includedPhotoModels.get(p.photoModel) || p.photoModel || '모델 정보 없음';
+        const field = (label, text) => `<div class="sw-photo-field"><b>${label}</b><div>${esc(text)}</div></div>`;
+        return glassWrap('center', enter, `<div class="sw-gtitle"><b>사진 생성 정보</b></div>
+            ${field('모델', model + (info ? ' · 요청 ' + info.width + '×' + info.height : ''))}
+            ${info ? field('장면 설명', info.scene) + field('이미지 프롬프트', info.prompt)
+                + (info.negative ? field('네거티브 프롬프트', info.negative) : '')
+                : field('프롬프트', '기록 기능을 추가하기 전에 생성한 사진입니다.')}
+            <div class="sw-gfoot">${info ? '<span data-act="copy-photo-prompt">프롬프트 복사</span>' : ''}<span class="primary" data-act="sheet-close">닫기</span></div>`);
+    }
+    if (sh.t === 'post-more') {
+        const p = db.posts.find(x => x.id === sh.id);
+        if (!p) { view.sheet = null; return ''; }
+        const hasPhoto = validPhoto(p.photo) || photoJobs.has(p.id);
+        const body = `<div class="sw-gtitle"><b>게시물 관리</b></div>
+            ${hasPhoto ? `<div class="sw-gi danger" data-act="del-photo-only">${ic('trash')}<span>${photoJobs.has(p.id) && !p.photo ? '사진 생성 취소' : '이미지만 삭제'}</span></div>` : ''}
+            <div class="sw-gi danger" data-act="del-post-do">${ic('trash')}<span>글 삭제</span></div>
+            <div class="sw-gdiv"></div>
+            <div class="sw-gi" data-act="sheet-close"><span style="color:var(--sub);margin:0 auto;font-weight:600">취소</span></div>`;
+        return glassWrap('center', enter, body);
+    }
+    if (sh.t === 'save-img-preview') {
+        return glassWrap('center wide', enter, `<div class="sw-gtitle"><b>이미지 저장</b></div>
+            <div class="sw-photo-field">이미지를 길게 눌러 저장하거나 아래 버튼을 눌러 주세요.</div>
+            <div class="sw-img-prev"><img src="${esc(sh.url)}" alt="게시글 이미지"></div>
+            <div class="sw-gfoot"><span data-act="download-img-preview">파일 저장</span><span class="primary" data-act="sheet-close">닫기</span></div>`);
+    }
     if (sh.t === 'share') {
         const p = db.posts.find((x) => x.id === sh.id);
         if (!p) { view.sheet = null; return ''; }
         const body = `<div class="sw-gtitle"><b>공유</b></div>
             <div class="sw-gi" data-act="cp-orig"><span>원문 복사</span></div>
             ${p.ko ? '<div class="sw-gi" data-act="cp-ko"><span>번역 복사</span></div><div class="sw-gi" data-act="cp-both"><span>원문과 번역 함께 복사</span></div>' : ''}
+            ${validPhoto(p.photo) ? '<div class="sw-gi" data-act="photo-info"><span>사진 생성 정보</span></div>' : ''}
             <div class="sw-gi" data-act="save-img"><span>게시글 이미지로 저장</span></div>
             <div class="sw-gdiv"></div>
             <div class="sw-gi" data-act="sheet-close"><span style="color:var(--sub);margin:0 auto;font-weight:600">취소</span></div>`;
@@ -3562,10 +4071,12 @@ function render(resetScroll = false, toY = null) {
         const el = panel.querySelector('#' + id);
         if (el) keep[id] = [el.value, document.activeElement === el, el.selectionStart, el.selectionEnd, el.scrollTop];
     }
+    const hadUsage = panel.querySelector('.sw-photo-usage');
     const pg = top_();
     const body = pg.t === 'thread' ? threadPage(pg.id) : pg.t === 'profile' ? profilePage(pg.key) : pg.t === 'find' ? findPage() : pg.t === 'settings' ? settingsPage() : pg.t === 'prompt' ? promptPage() : pg.t === 'rels' ? relsPage(pg.key) : pg.t === 'sheet' ? sheetPage(pg.key) : pg.t === 'inject' ? injectPage() : pg.t === 'debug' ? debugPage() : homePage();
     const zoom = view.zoom ? `<div class="sw-zoom" data-act="zoom-close"><img src="${esc(view.zoom[0])}"><span class="sw-btn" data-act="zoom-close">${ic('x')}</span></div>` : '';
     panel.innerHTML = `<div class="sw-page">${body}</div>${bottomBar()}${sheetHtml()}${zoom}<div class="sw-saving" role="status" hidden>저장 중…</div>`;
+    if (!hadUsage && panel.querySelector('.sw-photo-usage')) void refreshPhotoUsage();
     const fallback = view.zoom?.[1];
     if (fallback) panel.querySelector('.sw-zoom img')?.addEventListener('error', e => {
         e.currentTarget.src = fallback;
@@ -3669,11 +4180,8 @@ async function onClick(e) {
         return render();
     }
     if (d.del) {
-        if (!confirm('이 글을 지울까요? (답글도 같이 지워져요)')) return;
-        const th = top_().t === 'thread' ? threadPosts(top_().id) : [];
-        if (th.some((p) => p.id === d.del) && top_().id === d.del) { const rest = th.find((p) => p.id !== d.del); if (rest) top_().id = rest.id; }
-        removePost(d.del);
-        return top_().t === 'thread' && !threadPosts(top_().id).length ? back() : render();
+        view.sheet = { t: 'post-more', id: d.del };
+        return render();
     }
     if (d.reply) {
         const p = db.posts.find((x) => x.id === d.reply);
@@ -3839,6 +4347,45 @@ async function onClick(e) {
             if (p) copyText(d.act === 'cp-orig' ? p.text : d.act === 'cp-ko' ? p.ko : `${p.text}\n\n${p.ko}`);
             return;
         }
+        case 'photo-refresh': return refreshPhotoUsage();
+        case 'photo-view': {
+            const p = db.posts.find(x => x.id === d.id);
+            if (validPhoto(p?.photo)) view.zoom = [p.photo, ''];
+            return render();
+        }
+        case 'photo-info': view.sheet = { t: 'photo-info', id: view.sheet?.id }; return render();
+        case 'copy-photo-prompt': {
+            const prompt = db.posts.find(x => x.id === view.sheet?.id)?.photoInfo?.prompt;
+            if (prompt) return copyText(prompt);
+            return;
+        }
+        case 'del-photo-only': {
+            const id = view.sheet?.id;
+            view.sheet = null;
+            if (id && removePostPhoto(id)) toast('이미지를 삭제했어요');
+            return render();
+        }
+        case 'del-post-do': {
+            const id = view.sheet?.id;
+            view.sheet = null;
+            if (!id || !db.posts.some(x => x.id === id)) return render();
+            const th = top_().t === 'thread' ? threadPosts(top_().id) : [];
+            if (th.some((p) => p.id === id) && top_().id === id) { const rest = th.find((p) => p.id !== id); if (rest) top_().id = rest.id; }
+            removePost(id);
+            void writeDb().then(() => flushPhotoDeletes());
+            return top_().t === 'thread' && !threadPosts(top_().id).length ? back() : render();
+        }
+        case 'download-img-preview': {
+            const sh = view.sheet;
+            if (sh?.t !== 'save-img-preview' || !sh.url) return;
+            const a = document.createElement('a');
+            a.href = sh.url;
+            a.download = sh.name || 'switter-post.png';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            return;
+        }
         case 'save-img': {
             const p = db.posts.find((x) => x.id === view.sheet?.id);
             view.sheet = null; render();
@@ -3917,11 +4464,31 @@ async function onClick(e) {
         }
         case 'me-avatar': view.avMode = 'draft'; avFile?.click(); return;
         case 'me-avatar-reset': if (view.meDraft) view.meDraft.avatar = ''; return render();
+        case 'unused-photos': {
+            try {
+                const paths = await unusedPhotos();
+                if (!paths.length) return toast('미사용 사진이 없어요.');
+                view.sheet = { t:'unused-photos', paths };
+                return render();
+            } catch { return toast('사진 목록을 확인하지 못했어요. 잠시 후 다시 시도해 주세요.'); }
+        }
+        case 'pick-unused':
+            t.setAttribute('aria-pressed', String(t.getAttribute('aria-pressed') !== 'true'));
+            return;
+        case 'delete-unused': {
+            if (view.sheet?.t !== 'unused-photos') return;
+            const paths = [...panel.querySelectorAll('[data-act="pick-unused"][aria-pressed="true"]')].map(el => view.sheet.paths[el.dataset.index]);
+            if (!paths.length) return toast('삭제할 사진을 선택해 주세요.');
+            if (!confirm('선택한 사진 ' + paths.length + '장을 서버에서 영구 삭제할까요?')) return;
+            paths.forEach(queuePhotoDelete);
+            view.sheet = null;
+            saveDb(); void writeDb(); return render();
+        }
         case 'wipe':
-            if (!confirm('Switter 글과 답글을 모두 삭제합니다(계정은 유지). 계속하시겠습니까?')) return;
-            gen++; db.posts = []; saveDb(); return render();
+            if (!confirm('Switter 글과 답글, 첨부 사진을 모두 삭제합니다(계정은 유지). 계속하시겠습니까?')) return;
+            gen++; for (const ctrl of photoJobs.values()) ctrl.abort(); detachPhotos(db.posts); db.posts = []; saveDb(); return render();
     }
-    if (d.open && !e.target.closest('a,button,input,textarea')) {
+    if (d.open && (t.matches('button[data-open]') || !e.target.closest('a,button,input,textarea'))) {
         if (top_().t === 'thread' && threadPosts(top_().id).some((p) => p.id === d.open)) {
             if (d.focus) { top_().focus = d.focus; top_().focused = false; render(); }
             return;
@@ -3951,6 +4518,25 @@ function onChange(e) {
         db.cfg = { ...(db.cfg || {}), profile: val, at }; saveDb();
     }
     if (el.dataset.set === 'memoryMsgs') { setSetting('memoryMsgs', Math.round(clamp(val, 0, 100, 20))); clearStoryCaches(); return render(); }
+    if (el.dataset.set === 'photoDailyLimit' || el.dataset.set === 'photoRetentionDays') {
+        const retention = el.dataset.set === 'photoRetentionDays';
+        const n = Number(val);
+        if (!(retention ? photoDays : photoCaps).includes(n)) return render();
+        if (retention && n && expiredPhotos(db.posts, n).length &&
+            !confirm('보관 기간이 지난 생성 사진 파일을 삭제합니다. 글과 북마크한 사진은 유지합니다. 변경할까요?')) return render();
+        setSetting(el.dataset.set, n);
+        if (retention) nextPhotoCleanup = 0;
+        return render();
+    }
+    if (el.dataset.set === 'photoPct') { setSetting('photoPct', photoChance({ photoPct: val })); return render(); }
+    if (el.dataset.set === 'photoModel' && !includedPhotoModels.has(val)) return render();
+    if (el.dataset.set === 'photoEnabled' && !val) {
+        for (const ctrl of photoJobs.values()) ctrl.abort();
+        photoUsageVersion++;
+        photoUsageBusy = false;
+        photoUsage = null;
+    }
+    if (el.dataset.set === 'photoAuto' && val && !confirm('설정한 확률로 사진을 첨부합니다. 한도 소진이나 조회 실패 시 글만 게시합니다. 켤까요?')) return render();
     if (el.dataset.set === 'activeStart') { setSetting('activeStart', Math.round(clamp(validHour(val, 8), 0, 23, 8))); return render(); }
     if (el.dataset.set === 'activeEnd') { setSetting('activeEnd', Math.round(clamp(validHour(val, 24), 1, 24, 24))); return render(); }
     if (el.dataset.set) { setSetting(el.dataset.set, val); if (el.dataset.set === 'theme' || el.dataset.set === 'textSizeOffset') applyTheme(); return render(); }
@@ -4000,6 +4586,12 @@ function onChange(e) {
         const a = db.accounts[el.dataset.acc];
         if (!a) return;
         let v = val;
+        if (el.dataset.field === 'autoPhotoPct') {
+            if (val === '') delete a.autoPhotoPct;
+            else a.autoPhotoPct = Math.round(clamp(val, 0, photoChance(settings()), 0));
+            saveDb();
+            return render();
+        }
         if (el.dataset.field === 'storyRef') {
             a.storyRef = !!v;
             if (isPersonaKey(el.dataset.acc) && a.storyRef) view.storyOpen = true;
@@ -4079,53 +4671,508 @@ async function copyText(t) {
     toast('복사했어요');
 }
 function loadImg(src) { return new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; }); }
-async function postImage(p) {
-    const w = who(p.by), s = settings();
-    const W = 1080, pad = 64, avS = 112, maxW = W - pad * 2;
-    const FONT = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
-    const cv = document.createElement('canvas'), g = cv.getContext('2d');
-    const wrap = (text, font) => {
-        g.font = font;
+function roundRectPath(g, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + rad, y);
+    g.arcTo(x + w, y, x + w, y + h, rad);
+    g.arcTo(x + w, y + h, x, y + h, rad);
+    g.arcTo(x, y + h, x, y, rad);
+    g.arcTo(x, y, x + w, y, rad);
+    g.closePath();
+}
+function drawVerifiedBadge(g, x, y, size) {
+    const cx = x + size / 2, cy = y + size / 2;
+    g.save();
+    g.fillStyle = '#1d9bf0';
+    g.beginPath();
+    g.arc(cx, cy, size * 0.44, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = '#ffffff';
+    g.lineWidth = Math.max(2, size * 0.12);
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    g.beginPath();
+    g.moveTo(x + size * 0.30, y + size * 0.51);
+    g.lineTo(x + size * 0.44, y + size * 0.65);
+    g.lineTo(x + size * 0.72, y + size * 0.37);
+    g.stroke();
+    g.restore();
+}
+const SW_ICON_PATHS = {
+    reply: ['M4 11.5a7.5 7 0 0 1 7.5-7h1A7.5 7 0 0 1 20 11.5 7.5 7 0 0 1 12.5 18.5H11l-5 3v-4.2A7 7 0 0 1 4 11.5z'],
+    rt: ['M7 4L4 7l3 3M4 7h11a3 3 0 0 1 3 3v2M17 20l3-3-3-3M20 17H9a3 3 0 0 1-3-3v-2'],
+    heart: ['M12 20s-7.5-4.6-7.5-10A4.3 4.3 0 0 1 12 7.3 4.3 4.3 0 0 1 19.5 10C19.5 15.4 12 20 12 20z'],
+    bookmark: ['M6 3.5h12v17l-6-4.2-6 4.2z'],
+    share: ['M12 15V4M7.5 8.5L12 4l4.5 4.5M5 13v6h14v-6'],
+    pin: ['M12 21s-6-5.6-6-11a6 6 0 0 1 12 0c0 5.4-6 11-6 11z'],
+    link: ['M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7L11.5 6.8M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5'],
+};
+function drawSvgIcon(g, name, x, y, size, color, filled = false, strokeWidth = 1.7) {
+    const paths = SW_ICON_PATHS[name];
+    if (!paths || typeof Path2D !== 'function') return;
+    g.save();
+    g.translate(x, y);
+    g.scale(size / 24, size / 24);
+    g.strokeStyle = color;
+    g.fillStyle = color;
+    g.lineWidth = strokeWidth;
+    g.lineCap = 'round';
+    g.lineJoin = 'round';
+    for (const d of paths) {
+        const p2 = new Path2D(d);
+        if (filled) g.fill(p2);
+        g.stroke(p2);
+    }
+    if (name === 'pin') {
+        g.beginPath();
+        g.arc(12, 10, 2, 0, Math.PI * 2);
+        g.stroke();
+    }
+    g.restore();
+}
+function drawCircleImg(g, img, x, y, size) {
+    g.save();
+    g.beginPath();
+    g.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2);
+    g.clip();
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        const sz = Math.min(img.naturalWidth, img.naturalHeight);
+        g.drawImage(img, (img.naturalWidth - sz) / 2, (img.naturalHeight - sz) / 2, sz, sz, x, y, size, size);
+    } else {
+        g.fillStyle = '#d0d4d8';
+        g.fillRect(x, y, size, size);
+    }
+    g.restore();
+}
+function drawActsBar(g, p, x, y, width, theme, FONT) {
+    const me = activeKey();
+    const liked = isLikedBy(p, me);
+    const saved = isSavedBy(p, me);
+    const likes = (p.likes || 0) + visibleLikedBy(p).length + (p.liked ? 1 : 0);
+    const replies = repliesUnder(p.id).length;
+    const rts = db.posts.filter((r) => r.repostOf === p.id && visible(r)).length;
+    const iRt = db.posts.some((r) => r.repostOf === p.id && r.by === me && !r.text && visible(r));
+    const icS = 17;
+    const icY = y + 6.5;
+    const numFont = `400 12px ${FONT}`;
+    g.font = numFont;
+    g.textBaseline = 'middle';
+    const items = [
+        { k: 'reply', n: replies, color: theme.sub, fill: false, left: x },
+        { k: 'rt', n: rts, color: iRt ? theme.rt : theme.sub, fill: false, left: x + 72 },
+        { k: 'heart', n: likes, color: liked ? theme.like : theme.sub, fill: liked, left: x + 144 },
+    ];
+    for (const it of items) {
+        drawSvgIcon(g, it.k, it.left, icY, icS, it.color, it.fill);
+        if (it.n > 0) {
+            g.fillStyle = it.color;
+            g.fillText(count(it.n), it.left + icS + 5, icY + icS / 2 + 0.5);
+        }
+    }
+    const shareX = x + width - icS;
+    const saveX = shareX - 27;
+    drawSvgIcon(g, 'bookmark', saveX, icY, icS, saved ? theme.accent : theme.sub, saved);
+    drawSvgIcon(g, 'share', shareX, icY, icS, theme.sub, false);
+    g.textBaseline = 'top';
+}
+async function postImage(p0) {
+    const s = settings();
+    const FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", "Segoe UI", Roboto, "Noto Sans KR", sans-serif';
+    const W = 390;
+    const dark = !!panel?.classList.contains('sw-dark');
+    const theme = dark
+        ? { bg: '#000000', ink: '#e7e9ea', sub: '#71767b', line: '#2f3336', thread: 'rgba(139,152,165,0.35)', accent: '#0a84ff', like: '#f91880', rt: '#00ba7c' }
+        : { bg: '#ffffff', ink: '#0f1419', sub: '#536471', line: '#eff3f4', thread: 'rgba(83,100,113,0.35)', accent: '#007aff', like: '#f91880', rt: '#00ba7c' };
+
+    const plainRt0 = !!(p0.repostOf && !p0.text);
+    const targetPost = (plainRt0 ? db.posts.find(x => x.id === p0.repostOf) : p0) || p0;
+    const includeThread = top_().t === 'thread';
+
+    // 그릴 블록 목록 구성: 스레드 화면이면 전체(원글+답글·대댓글 세로선), 아니면 선택한 글 1개만
+    const blocks = [];
+    if (includeThread) {
+        const roots = threadPosts(targetPost.rootId || targetPost.id);
+        roots.forEach((rp, idx) => {
+            const tree = threadTree(rp.id);
+            const isLastRoot = idx === roots.length - 1;
+            blocks.push({ kind: isLastRoot ? 'detail' : 'reply', p: rp, rtBy: null, up: false, down: idx < roots.length - 1 && !tree.length, divider: tree.length > 0 || isLastRoot });
+            if (tree.length) {
+                const ids = new Set(tree.map(([r]) => r.id));
+                const isKid = (r) => r.parentId !== rp.id && ids.has(r.parentId);
+                tree.forEach(([r], j) => {
+                    const next = tree[j + 1]?.[0];
+                    const nextKid = !!next && isKid(next);
+                    blocks.push({ kind: 'reply', p: r, rtBy: null, up: isKid(r), down: nextKid, divider: !nextKid });
+                });
+            }
+        });
+    } else {
+        blocks.push({ kind: 'detail', p: targetPost, rtBy: plainRt0 ? p0.by : null, up: false, down: false, divider: false });
+    }
+    if (!blocks.length) blocks.push({ kind: 'detail', p: targetPost, rtBy: null, up: false, down: false, divider: false });
+
+    // 필요한 모든 이미지 미리 로드
+    const urls = new Set();
+    for (const b of blocks) {
+        urls.add(avatarUrl(b.p.by));
+        if (validPhoto(b.p.photo)) urls.add(b.p.photo);
+        if (b.p.repostOf) {
+            const qo = db.posts.find(x => x.id === b.p.repostOf);
+            if (qo) urls.add(avatarUrl(qo.by));
+        }
+    }
+    const imgMap = new Map();
+    await Promise.all([...urls].filter(Boolean).map(async (u) => { imgMap.set(u, await loadImg(u)); }));
+
+    const mcv = document.createElement('canvas');
+    const mg = mcv.getContext('2d');
+    const wrap = (text, font, width) => {
+        mg.font = font;
         const out = [];
         for (const para of String(text || '').split('\n')) {
             let line = '';
             for (const tok of para.split(/(\s+)/)) {
                 if (!tok) continue;
-                if (g.measureText(line + tok).width <= maxW) { line += tok; continue; }
+                if (mg.measureText(line + tok).width <= width) { line += tok; continue; }
                 if (line.trim()) out.push(line.trimEnd());
                 line = tok.trimStart();
-                while (line && g.measureText(line).width > maxW) { let i = line.length; while (i > 1 && g.measureText(line.slice(0, i)).width > maxW) i--; out.push(line.slice(0, i)); line = line.slice(i); }
+                while (line && mg.measureText(line).width > width) {
+                    let i = line.length;
+                    while (i > 1 && mg.measureText(line.slice(0, i)).width > width) i--;
+                    out.push(line.slice(0, i));
+                    line = line.slice(i);
+                }
             }
             out.push(line);
         }
         return out;
     };
-    const tFont = `400 46px ${FONT}`, kFont = `400 38px ${FONT}`;
-    const tl = wrap(p.text, tFont), kl = p.ko && s.showKo ? wrap(p.ko, kFont) : [];
-    const H = pad + avS + 40 + tl.length * 64 + (kl.length ? 24 + kl.length * 54 : 0) + 110 + pad;
-    cv.width = W; cv.height = H;
-    const dark = panel?.classList.contains('sw-dark');
-    g.fillStyle = dark ? '#000' : '#fff'; g.fillRect(0, 0, W, H);
-    const img = await loadImg(avatarUrl(p.by));
-    g.save(); g.beginPath(); g.arc(pad + avS / 2, pad + avS / 2, avS / 2, 0, Math.PI * 2); g.clip();
-    if (img) { const sz = Math.min(img.naturalWidth, img.naturalHeight); g.drawImage(img, (img.naturalWidth - sz) / 2, (img.naturalHeight - sz) / 2, sz, sz, pad, pad, avS, avS); } else { g.fillStyle = '#d0d4d8'; g.fillRect(pad, pad, avS, avS); }
-    g.restore();
-    const ink = dark ? '#e7e9ea' : '#0f1419', sub = dark ? '#71767b' : '#536471';
+
+    // 레이아웃 사전 계산 (논리 px, W=390)
+    const layouts = blocks.map((b) => {
+        const p = b.p;
+        const isDetail = b.kind === 'detail';
+        const padL = isDetail ? 16 : 12;
+        const padR = isDetail ? 16 : 14;
+        const avS = 40;
+        const bodyX = isDetail ? padL : padL + avS + 8;
+        const bodyW = W - bodyX - padR;
+        const tFont = `400 ${isDetail ? 17 : 15}px ${FONT}`;
+        const tLH = isDetail ? 22.5 : 20;
+        const kFont = `400 ${isDetail ? 14 : 13}px ${FONT}`;
+        const kLH = isDetail ? 18.5 : 17.5;
+        const tl = p.text ? wrap(p.text, tFont, bodyW) : [];
+        const kl = p.ko && s.showKo ? wrap(p.ko, kFont, bodyW) : [];
+        const photoImg = validPhoto(p.photo) ? imgMap.get(p.photo) : null;
+        const photoH = photoImg && photoImg.naturalWidth > 0
+            ? Math.min(420, Math.round(bodyW * (photoImg.naturalHeight / photoImg.naturalWidth)))
+            : 0;
+        const linkFont = `400 14px ${FONT}`;
+        const linkLines = p.link ? wrap(p.link, linkFont, bodyW - 44).slice(0, 2) : [];
+        const quoteOrig = p.repostOf ? db.posts.find(x => x.id === p.repostOf) : null;
+        const qPadX = 12, qPadY = 9, qW = bodyW - qPadX * 2;
+        const qTFont = `400 14px ${FONT}`, qTLH = 18.5;
+        const qKFont = `400 13px ${FONT}`, qKLH = 17;
+        const qText = quoteOrig?.text ? wrap(quoteOrig.text, qTFont, qW).slice(0, 6) : [];
+        const qKo = quoteOrig?.ko && s.showKo ? wrap(quoteOrig.ko, qKFont, qW).slice(0, 4) : [];
+        const qH = p.repostOf
+            ? (!quoteOrig ? 36 : qPadY * 2 + 18 + (qText.length ? 5 + qText.length * qTLH : 0) + (qKo.length ? 4 + qKo.length * qKLH : 0))
+            : 0;
+        const likedTxt = isDetail ? likedByText(p).replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'") : '';
+
+        let h = isDetail ? 10 : 10;
+        if (b.rtBy) h += 19;
+        if (isDetail) {
+            h += avS;
+            if (tl.length) h += 10 + tl.length * tLH;
+        } else {
+            const topStart = 20;
+            h += Math.max(avS + 2, topStart + (tl.length ? 1 + tl.length * tLH : 0));
+        }
+        if (p.place) h += 4 + 16;
+        if (kl.length) h += 5 + kl.length * kLH;
+        if (photoH) h += 9 + photoH;
+        if (p.link) h += 8 + (18 + linkLines.length * 18);
+        if (qH) h += 8 + qH;
+        if (isDetail) {
+            h += 10 + 16 + 8; // fullTime
+            h += 1; // divider
+            if (likedTxt) h += 30 + 1;
+            h += 38; // acts bar
+        } else {
+            h += 2 + 30 + 4; // acts bar
+        }
+        if (b.divider) h += 1;
+        return {
+            b, isDetail, padL, padR, avS, bodyX, bodyW,
+            tFont, tLH, kFont, kLH, tl, kl,
+            photoImg, photoH, linkFont, linkLines,
+            quoteOrig, qPadX, qPadY, qW, qTFont, qTLH, qKFont, qKLH, qText, qKo, qH,
+            likedTxt, h,
+        };
+    });
+
+    const totalH = Math.ceil(layouts.reduce((sum, l) => sum + l.h, 0));
+    // 아이폰 Safari 최대 캔버스 높이(16384px) 안전 보호 + 최대 3배 고해상도
+    const S = Math.max(1, Math.min(3, Math.floor(14400 / Math.max(1, totalH))));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(W * S);
+    cv.height = Math.round(totalH * S);
+    const g = cv.getContext('2d');
+    g.scale(S, S);
+    g.fillStyle = theme.bg;
+    g.fillRect(0, 0, W, totalH);
     g.textBaseline = 'top';
-    g.fillStyle = ink; g.font = `700 44px ${FONT}`; g.fillText(w.name, pad + avS + 28, pad + 10, maxW - avS - 28);
-    g.fillStyle = sub; g.font = `400 38px ${FONT}`; g.fillText('@' + w.handle, pad + avS + 28, pad + 64, maxW - avS - 28);
-    let y = pad + avS + 40;
-    g.fillStyle = ink; g.font = tFont; for (const l of tl) { g.fillText(l, pad, y); y += 64; }
-    if (kl.length) { y += 24; g.fillStyle = sub; g.font = kFont; for (const l of kl) { g.fillText(l, pad, y); y += 54; } }
-    y += 40;
-    g.fillStyle = sub; g.font = `400 34px ${FONT}`; g.fillText(`${fullTime(p.at)} · Switter`, pad, y);
+
+    let y = 0;
+    for (const L of layouts) {
+        const { b, isDetail, padL, avS, bodyX, bodyW, tFont, tLH, kFont, kLH, tl, kl, photoImg, photoH, linkFont, linkLines, quoteOrig, qPadX, qPadY, qW, qTFont, qTLH, qKFont, qKLH, qText, qKo, qH, likedTxt } = L;
+        const p = b.p;
+        const w = who(p.by);
+        const blockTop = y;
+        const blockBottom = y + L.h - (b.divider ? 1 : 0);
+
+        // 대댓글 세로 연결선 (프사 중심 x = 31)
+        if (!isDetail && b.up) {
+            g.fillStyle = theme.thread;
+            g.fillRect(31, blockTop, 2, 5);
+        }
+        if (!isDetail && b.down) {
+            const lineStart = blockTop + 59;
+            if (blockBottom > lineStart) {
+                g.fillStyle = theme.thread;
+                g.fillRect(31, lineStart, 2, blockBottom - lineStart);
+            }
+        }
+
+        let cy = y + 10;
+        if (b.rtBy) {
+            const rtWho = b.rtBy === 'me' && activeKey() === 'me' ? '재게시했습니다' : `${who(b.rtBy).name} 님이 재게시했습니다`;
+            drawSvgIcon(g, 'rt', 29, cy + 1, 12, theme.sub, false, 2);
+            g.fillStyle = theme.sub;
+            g.font = `600 12px ${FONT}`;
+            g.fillText(rtWho, 46, cy, W - 62);
+            cy += 19;
+        }
+
+        const avImg = imgMap.get(avatarUrl(p.by));
+        if (isDetail) {
+            drawCircleImg(g, avImg, padL, cy, avS);
+            const nx = padL + avS + 10;
+            const bSz = isPersonaKey(p.by) ? 14 : 0;
+            const nMax = W - nx - L.padR - (bSz ? bSz + 4 : 0);
+            g.fillStyle = theme.ink;
+            g.font = `600 15px ${FONT}`;
+            g.fillText(w.name, nx, cy + 3, nMax);
+            if (bSz) drawVerifiedBadge(g, nx + Math.min(nMax, g.measureText(w.name).width) + 4, cy + 4, bSz);
+            g.fillStyle = theme.sub;
+            g.font = `400 13px ${FONT}`;
+            g.fillText('@' + w.handle, nx, cy + 22, W - nx - L.padR);
+            cy += avS;
+            if (tl.length) {
+                cy += 10;
+                g.fillStyle = theme.ink;
+                g.font = tFont;
+                for (const line of tl) { g.fillText(line, bodyX, cy); cy += tLH; }
+            }
+        } else {
+            drawCircleImg(g, avImg, padL, cy + 2, avS);
+            let hx = bodyX;
+            const rightLim = bodyX + bodyW;
+            const timeStr = `· ${agoKo(p.at)}`;
+            g.font = `400 13px ${FONT}`;
+            const timeW = g.measureText(timeStr).width;
+            const bSz = isPersonaKey(p.by) ? 14 : 0;
+            g.font = `600 15px ${FONT}`;
+            const nameMax = Math.max(40, bodyW - timeW - 40 - (bSz ? bSz + 4 : 0));
+            g.fillStyle = theme.ink;
+            g.fillText(w.name, hx, cy, nameMax);
+            hx += Math.min(nameMax, g.measureText(w.name).width) + (bSz ? 3 : 5);
+            if (bSz) { drawVerifiedBadge(g, hx, cy + 1.5, bSz); hx += bSz + 4; }
+            g.font = `400 13px ${FONT}`;
+            g.fillStyle = theme.sub;
+            const handleMax = Math.max(0, rightLim - hx - timeW - 6);
+            if (handleMax > 12) {
+                const hStr = '@' + w.handle;
+                g.fillText(hStr, hx, cy + 1.5, handleMax);
+                hx += Math.min(handleMax, g.measureText(hStr).width) + 4;
+            }
+            g.fillText(timeStr, hx, cy + 1.5, Math.max(0, rightLim - hx));
+            cy += 20;
+            if (tl.length) {
+                cy += 1;
+                g.fillStyle = theme.ink;
+                g.font = tFont;
+                for (const line of tl) { g.fillText(line, bodyX, cy); cy += tLH; }
+            }
+        }
+
+        if (p.place) {
+            cy += 4;
+            drawSvgIcon(g, 'pin', bodyX, cy + 1, 13, theme.sub);
+            g.fillStyle = theme.sub;
+            g.font = `400 12px ${FONT}`;
+            g.fillText(p.place, bodyX + 16, cy + 1, bodyW - 16);
+            cy += 16;
+        }
+        if (kl.length) {
+            cy += 5;
+            g.save();
+            g.globalAlpha = 0.85;
+            g.fillStyle = theme.sub;
+            g.font = kFont;
+            for (const line of kl) { g.fillText(line, bodyX, cy); cy += kLH; }
+            g.restore();
+        }
+        if (photoH && photoImg) {
+            cy += 9;
+            g.save();
+            roundRectPath(g, bodyX, cy, bodyW, photoH, 14);
+            g.clip();
+            const sr = photoImg.naturalWidth / photoImg.naturalHeight;
+            const dr = bodyW / photoH;
+            let sx = 0, sy = 0, sw = photoImg.naturalWidth, sh = photoImg.naturalHeight;
+            if (sr > dr) { sw = photoImg.naturalHeight * dr; sx = (photoImg.naturalWidth - sw) / 2; }
+            else if (sr < dr) { sh = photoImg.naturalWidth / dr; sy = (photoImg.naturalHeight - sh) / 2; }
+            g.drawImage(photoImg, sx, sy, sw, sh, bodyX, cy, bodyW, photoH);
+            g.restore();
+            g.strokeStyle = theme.line;
+            g.lineWidth = 1;
+            roundRectPath(g, bodyX, cy, bodyW, photoH, 14);
+            g.stroke();
+            cy += photoH;
+        }
+        if (p.link) {
+            cy += 8;
+            const boxH = 18 + linkLines.length * 18;
+            roundRectPath(g, bodyX, cy, bodyW, boxH, 14);
+            g.strokeStyle = theme.line;
+            g.lineWidth = 1;
+            g.stroke();
+            drawSvgIcon(g, 'link', bodyX + 12, cy + Math.floor((boxH - 16) / 2), 16, theme.sub);
+            g.fillStyle = theme.ink;
+            g.font = linkFont;
+            let ly = cy + 9;
+            for (const ll of linkLines) { g.fillText(ll, bodyX + 34, ly, bodyW - 44); ly += 18; }
+            cy += boxH;
+        }
+        if (qH) {
+            cy += 8;
+            roundRectPath(g, bodyX, cy, bodyW, qH, 14);
+            g.strokeStyle = theme.line;
+            g.lineWidth = 1;
+            g.stroke();
+            if (!quoteOrig) {
+                g.fillStyle = theme.sub;
+                g.font = qTFont;
+                g.fillText('지워진 게시물이에요', bodyX + qPadX, cy + 10);
+            } else {
+                const qw = who(quoteOrig.by);
+                const qx = bodyX + qPadX;
+                let qy = cy + qPadY;
+                drawCircleImg(g, imgMap.get(avatarUrl(quoteOrig.by)), qx, qy, 18);
+                let qnx = qx + 24;
+                const qbSz = isPersonaKey(quoteOrig.by) ? 13 : 0;
+                g.font = `800 14px ${FONT}`;
+                g.fillStyle = theme.ink;
+                const qnMax = Math.max(40, qW - 24 - 60 - (qbSz ? qbSz + 3 : 0));
+                g.fillText(qw.name, qnx, qy + 1, qnMax);
+                qnx += Math.min(qnMax, g.measureText(qw.name).width) + 4;
+                if (qbSz) { drawVerifiedBadge(g, qnx, qy + 2, qbSz); qnx += qbSz + 4; }
+                g.font = `400 14px ${FONT}`;
+                g.fillStyle = theme.sub;
+                g.fillText(`@${qw.handle} · ${agoKo(quoteOrig.at)}`, qnx, qy + 1, Math.max(0, qx + qW - qnx));
+                qy += 18;
+                if (qText.length) {
+                    qy += 5;
+                    g.fillStyle = theme.ink;
+                    g.font = qTFont;
+                    for (const ql of qText) { g.fillText(ql, qx, qy); qy += qTLH; }
+                }
+                if (qKo.length) {
+                    qy += 4;
+                    g.save();
+                    g.globalAlpha = 0.85;
+                    g.fillStyle = theme.sub;
+                    g.font = qKFont;
+                    for (const ql of qKo) { g.fillText(ql, qx, qy); qy += qKLH; }
+                    g.restore();
+                }
+            }
+            cy += qH;
+        }
+
+        if (isDetail) {
+            cy += 10;
+            g.fillStyle = theme.sub;
+            g.font = `400 13px ${FONT}`;
+            g.fillText(fullTime(p.at), bodyX, cy, bodyW);
+            cy += 16 + 8;
+            g.fillStyle = theme.line;
+            g.fillRect(bodyX, cy, bodyW, 1);
+            cy += 1;
+            if (likedTxt) {
+                g.save();
+                g.globalAlpha = 0.85;
+                drawSvgIcon(g, 'heart', bodyX, cy + 9, 12, theme.sub, true);
+                g.fillStyle = theme.sub;
+                g.font = `600 12px ${FONT}`;
+                g.fillText(likedTxt, bodyX + 17, cy + 9, bodyW - 17);
+                g.restore();
+                cy += 30;
+                g.fillStyle = theme.line;
+                g.fillRect(bodyX, cy, bodyW, 1);
+                cy += 1;
+            }
+            drawActsBar(g, p, bodyX - 6, cy + 4, bodyW + 6, theme, FONT);
+        } else {
+            const actsY = Math.max(cy + 2, blockBottom - 34);
+            drawActsBar(g, p, bodyX - 6, actsY, bodyW + 6, theme, FONT);
+        }
+
+        if (b.divider) {
+            g.fillStyle = theme.line;
+            g.fillRect(0, y + L.h - 1, W, 1);
+        }
+        y += L.h;
+    }
+
+    const repName = who(targetPost.by).handle;
+    const filename = `switter-${repName}-${targetPost.id}.png`;
+    const dataUrl = cv.toDataURL('image/png');
     const blob = await new Promise((ok) => cv.toBlob(ok, 'image/png'));
-    if (!blob) throw new Error('이미지를 만들 수 없어요');
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = `switter-${w.handle}-${p.id}.png`;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
-    toast('이미지로 저장했어요');
+    const ua = navigator.userAgent || '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const isTouch = isIOS || !!matchMedia?.('(pointer: coarse)')?.matches;
+
+    // 1단계: 모바일·iOS에서는 기본 공유 시트 우선 (사진첩 저장 지원)
+    if (isTouch && blob && typeof File === 'function' && navigator.canShare) {
+        try {
+            const file = new File([blob], filename, { type: 'image/png' });
+            if (navigator.canShare({ files: [file] })) {
+                await navigator.share({ files: [file], title: 'Switter' });
+                return;
+            }
+        } catch (err) {
+            if (err?.name === 'AbortError') return;
+        }
+    }
+    // 2단계: PC 데스크톱 브라우저 다운로드
+    if (!isIOS && blob) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+        toast('이미지로 저장했어요');
+        return;
+    }
+    // 3단계: iOS / 마이실리 웹뷰 등 다운로드가 막힌 환경용 미리보기 시트 (길게 눌러 저장)
+    view.sheet = { t: 'save-img-preview', url: dataUrl, name: filename };
+    render();
 }
 
 // ───────────────────────── 시작 ─────────────────────────
@@ -4235,8 +5282,8 @@ function unshift() {
     const flush = () => { if (saveTimer) writeDb(); };
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); else refresh(); });
-    setInterval(() => { tick(); if (panel && !panel.hidden && !view.sheet && !view.zoom && !panel.querySelector('textarea:focus,input:focus')) render(); }, 60_000);
-    setTimeout(tick, 15_000);
+    setInterval(() => { void cleanPhotos(); tick(); if (panel && !panel.hidden && !view.sheet && !view.zoom && !panel.querySelector('textarea:focus,input:focus,select:focus')) render(); }, 60_000);
+    setTimeout(() => { void cleanPhotos(); tick(); }, 15_000);
     window.addEventListener('online', refresh);
     setInterval(checkNotes, 20_000);
     try {

@@ -3,7 +3,7 @@ import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { empty, copy, importLegacy, merge, createStore } from './sync.js';
+import { empty, copy, importLegacy, merge, createStore, timeoutSignal } from './sync.js';
 import { KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool, inspectKeywordPools } from './keywords.js';
 
 const post = id => ({ id, by: 'me', text: '동기화 🌙', at: Date.now() });
@@ -46,14 +46,15 @@ const root = mkdtempSync(join(tmpdir(), 'sw-test-'));
 const app = express();
 app.use(express.json({ limit: '20mb' }));
 app.use((req, res, next) => {
-    const handle = req.headers['x-test-user'] === 'other' ? 'other' : 'test';
+    const handle = ['other','photos'].includes(req.headers['x-test-user']) ? req.headers['x-test-user'] : 'test';
     const base = join(root, handle), files = join(base, 'user/files');
     mkdirSync(files, { recursive: true });
-    req.user = { profile: { handle }, directories: { root: base, files } };
+    req.user = { profile: { handle }, directories: { root: base, files, userImages: join(base, "user/images") } };
     next();
 });
 app.get('/api/users/me', (req, res) => res.json(req.user.profile));
 app.use('/api/files', router);
+app.use('/api/images', (await dep('src/endpoints/images.js')).router);
 app.use('/', (await dep('src/users.js')).router);
 const http = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
 const url = 'http://127.0.0.1:' + http.address().port;
@@ -66,7 +67,7 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
     const code = source.replace(/^import .*$/gm, '').replaceAll('import.meta.url', JSON.stringify(import.meta.url));
     const stub = { getElementById() {}, addEventListener() {} };
     const stubs = {
-        empty, copy, merge, importLegacy, validate, createStore: h => createStore(h, backend),
+        empty, copy, merge, importLegacy, validate, timeoutSignal, createStore: h => createStore(h, backend),
         KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool,
         SillyTavern: { getContext: () => api, libs: { localforage: lf } },
         user_avatar: userAvatar, document: stub, window: stub, confirm: () => accept,
@@ -75,7 +76,7 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
         },
     };
     return Function(...Object.keys(stubs), code + `
-        return { api: ctx(), settings, makeReplies, draft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
+        return { api: ctx(), settings, autoCount, mergeForSave, removePost, removePostPhoto, onMediaError, unusedPhotos, flushPhotoDeletes, replyText, expiredPhotos, cleanPhotos, refreshPhotoUsage, autoPhotoChance, photoModelFor, photoPrompt, photoPayload, photoJobs, photoRow, attachPhoto, makeReplies, parseActivity, targetOf, draft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
             follow, unfollow, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES,
             activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
@@ -84,7 +85,7 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
             swBlock, swReference, swRefBlock, swCheckGeneratedText, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
             pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_STORY_RULE, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, directPost, directReply,
-            onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
+            onClick, onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
             close: () => clearTimeout(saveTimer) };
     `)(...Object.values(stubs));
 }
@@ -833,6 +834,16 @@ try {
     assert.equal(v12.connectedPersona('A'), 'p1');
     assert.equal(v12.hasAmbiguousPersonas('A'), false);
 
+    // 번호 앞 #이 빠져도 답글 표시는 본문에 포함되지 않아야 한다.
+    for (const prefix of ['#', '']) {
+        const [reply] = v12.parseActivity(`[Reply: ${prefix}7 @jonesy_rugby] A smooth marble.`);
+        assert.equal(reply.type, 'reply');
+        assert.equal(reply.num, 7);
+        assert.equal(reply.target, 'jonesy_rugby');
+        assert.deepEqual(reply.body, ['A smooth marble.']);
+    }
+    assert.deepEqual(v12.parseActivity('[Reply: unknown @blairc] Nope\n***\nFresh original').map(it => it.body), [['Fresh original']]);
+
     // 8-4) 수동 글쓰기(force=true)라도 autoReply/autoLike/autoRepost OFF 존중
     const targetPost = { id: 'tp_off', by: 'B', text: 'hello there', ko: '', at: now - 60_000, likes: 0 };
     v12.get().posts.push(targetPost);
@@ -844,7 +855,7 @@ try {
     v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
         if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
         offPrompts.push(messages);
-        if (++offTurn === 1) return { content: '[Reply: #1 @blairc]\nNope\n***\n[Like: #1 @blairc]\n***\n**Alex Miller** @alexm · 10:00\nFresh original' };
+        if (++offTurn === 1) return { content: '[Reply: 1 @blairc] Nope\n***\n[Like: #1 @blairc]\n***\n**Alex Miller** @alexm · 10:00\nFresh original\n[Place: 📍 Campus Cafe]' };
         return { content: '[Repost: #1 @blairc]\nNope' };
     };
     await v12.draft('A', true);
@@ -855,8 +866,263 @@ try {
     const addedPosts = v12.get().posts.slice(countBefore);
     assert.equal(addedPosts.length, 1);
     assert.equal(addedPosts[0].text, 'Fresh original');
+    assert.match(offPrompts[0][0].content, /\[Place: short venue name\]/);
+    assert.equal(addedPosts[0].place, 'Campus Cafe');
+    assert.match(v12.postRow(addedPosts[0]), /sw-place.*Campus Cafe/);
+    assert.match(v12.postRow(addedPosts[0], {detail:true}), /sw-place.*Campus Cafe/);
+    const places = v12.parseActivity('First\n**[Place：Library]**\n***\nSecond\n***\nThird\n[Place: <tag>]\n***\nFourth\n[Place: unfinished');
+    assert.deepEqual(places.map(x => x.place || ''), ['Library', '', '', '']);
+    assert.deepEqual(places.map(x => x.body.join('')), ['First','Second','Third','Fourth']);
+    assert.doesNotMatch(v12.postRow(targetPost), /sw-place/);
+    console.log('PASS: optional check-in per post, pin in feed and detail, clean post text');
     assert(!targetPost.likedBy?.includes('A'));
     Object.assign(v12.get().accounts.A, { autoReply: true, autoLike: true, autoRepost: true });
+
+    // NanoGPT 응답만 모의 처리하고 실제 실리 이미지 저장 경로로 원본을 검증한다.
+    {
+        const savedFetch = globalThis.fetch;
+        const pic = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        const calls = [];
+        const prevSend = v12.api.ConnectionManagerRequestService.sendRequest;
+        const replyFlags = Object.entries(v12.get().accounts).map(([k, a]) => [k, a.autoReply]);
+        try {
+            for (const [k] of replyFlags) v12.get().accounts[k].autoReply = false;
+            assert.equal(v12.settings().photoPct, 15);
+            v12.api.extensionSettings.switter = {...v12.settings(),photoDefaultsV2:undefined,photoPct:100};
+            assert.equal(v12.settings().photoPct, 15);
+            v12.settings().photoPct = 100;
+            assert.equal(v12.settings().photoPct, 100);
+            assert.equal(v12.autoPhotoChance({photoPct:15}, {}), 15);
+            assert.equal(v12.autoPhotoChance({photoPct:15}, {autoPhotoPct:89}), 15);
+            assert.equal(v12.autoPhotoChance({photoPct:15}, {autoPhotoPct:4}), 4);
+            const pref = {photoEnabled:true,photoPct:100,photoModel:'hidream',photoAuto:true};
+            assert.equal(v12.photoModelFor(pref, false, {autoPhotoPct:0}), '');
+            assert.equal(v12.photoModelFor(pref, true, {autoPhotoPct:0}), 'hidream');
+            assert.equal(v12.photoModelFor(v12.settings(), true), '');
+            Object.assign(v12.settings(), { photoModel: 'qwen-image-2.0', photoAuto: true });
+            assert.equal(v12.settings().photoEnabled, false);
+            assert.equal(v12.settings().photoAuto, false);
+            assert.match(v12.settingsPage(), /data-set="photoEnabled"/);
+            assert.doesNotMatch(v12.settingsPage(), /data-set="photoModel"|data-set="photoPct"|data-set="photoAuto"|sw-photo-usage/);
+            v12.api.extensionSettings.switter = { ...v12.settings(), photoEnabled: undefined, photoModel: 'hidream', photoPct: 65 };
+            assert.equal(v12.settings().photoEnabled, true);
+            assert.equal(v12.settings().photoModel, 'hidream');
+            assert.equal(v12.settings().photoPct, 65);
+            const menu = v12.settingsPage().match(/<select data-set="photoModel">([\s\S]*?)<\/select>/)[1];
+            assert.deepEqual([...menu.matchAll(/value="([^"]*)"/g)].map(m => m[1]), ['z-image-turbo', 'qwen-image', 'hidream', 'chroma']);
+            assert.doesNotMatch(menu, /사용 안 함/);
+            globalThis.fetch = async (path, opts) => {
+                assert.equal(path, '/api/nanogpt/credits');
+                assert.equal(opts.method, 'POST');
+                return Response.json({subscription:{active:true,limits:{dailyImages:100},daily_images:{used:42,remaining:58}}});
+            };
+            await v12.refreshPhotoUsage();
+            assert.match(v12.settingsPage(), /오늘의 이미지 생성.*42 \/ 100장/);
+            assert.match(v12.settingsPage(), /width:42%/);
+            globalThis.fetch = async () => Response.json({subscription:null});
+            await v12.refreshPhotoUsage();
+            assert.match(v12.settingsPage(), /조회 불가/);
+            assert.doesNotMatch(v12.settingsPage(), /width:42%/);
+            Object.assign(v12.settings(), {photoPct:100,photoEnabled:false,photoAuto:true});
+            assert.equal(v12.photoModelFor(v12.settings(), true), '');
+            assert.equal(v12.photoModelFor(v12.settings(), false), '');
+            Object.assign(v12.settings(), {photoEnabled:true,photoAuto:false});
+            assert.equal(v12.settings().photoAuto, false);
+            assert.equal(v12.photoModelFor({photoModel:'qwen-image-2.0', photoAuto:true}, false), '');
+            v12.settings().photoModel = 'z-image-turbo';
+            assert.equal(v12.photoModelFor(v12.settings(), false), '');
+            assert.equal(v12.photoModelFor({...v12.settings(), photoPct:0}, true), '');
+            assert.match(v12.photoPrompt('a bus at night', 12), /at night, low light, unedited, slight grain$/);
+            assert.match(v12.photoPrompt('a bus', 20), /at night, low light/);
+            assert.match(v12.photoPrompt('a bus', 5), /at night, low light/);
+            assert.match(v12.photoPrompt('a bus', 6), /natural lighting, unedited$/);
+            assert.match(v12.photoPrompt('a bus in daylight', 23), /natural lighting/);
+            for (const [id, w, h, negative] of [['z-image-turbo',1536,1024,false],['qwen-image',1024,768,true],['hidream',1168,880,true],['chroma',1024,768,false]]) {
+                for (const portrait of [true, false]) {
+                    const req = v12.photoPayload(id, 'a bus', 13, () => portrait ? 0.8 : 0.1);
+                    assert.deepEqual([req.width, req.height], portrait ? [h,w] : [w,h]);
+                    assert.equal(req.resolution, [req.width,req.height].join(id === 'z-image-turbo' ? '*' : 'x'));
+                    assert.equal(!!req.negative_prompt, negative);
+                    if (negative) assert.match(req.negative_prompt, /^close-up, macro, centered subject, zoom, isolated object, product photo, food photography, .*HDR, portrait, selfie, close-up person, detailed face, looking at camera$/);
+                    assert.equal(req.prompt, 'Casual iPhone snapshot from a natural distance, a bus, natural lighting, unedited');
+                    assert.equal(v12.photoPayload(id, 'a bus', 23).prompt, 'Casual iPhone snapshot from a natural distance, a bus, at night, low light, unedited, slight grain');
+                }
+            }
+            assert.doesNotMatch(v12.photoPrompt('cloudy sky'), /slight grain/);
+            let remaining = 0;
+            globalThis.fetch = async (path, options) => {
+                if (path === '/api/nanogpt/credits') {
+                    if (remaining < 0) throw Error('offline');
+                    return Response.json({subscription:{active:true, limits:{dailyImages:100},daily_images:{used:100-remaining,remaining}}});
+                }
+                if (path === '/api/sd/nanogpt/generate') {
+                    remaining--;
+                    calls.push(JSON.parse(options.body));
+                    return Response.json({ image: pic });
+                }
+                if (path === '/api/images/upload') return savedFetch(url + path, options);
+                return savedFetch(path, options);
+            };
+            assert.equal(v12.parseActivity('Hi\n[Photo: backyard pool\n at dusk]')[0].scene,'backyard pool at dusk');
+            assert.equal(v12.replyText('Hi\n[Photo]: hidden'),'Hi');
+            const blocks = v12.parseActivity('First\n***\nSecond **[Photo： backyard pool]**\n[Place： Poolside]\n***\n**SKIP**\n[Photo: ignored]');
+            assert.deepEqual(blocks.map(b => b.body.join(' ')), ['First','Second']);
+            assert.equal(blocks[0].scene,undefined);
+            assert.equal(blocks[1].scene,'backyard pool');
+            assert.equal(blocks[1].place,'Poolside');
+            assert.equal(v12.replyText('Hello\n[Photo: hidden]\n[Place: hidden]'),'Hello');
+            assert.equal(v12.replyText('**SKIP**'),'');
+            assert.equal(v12.replyText('@someone: SKIP'),'');
+            const translated = [{}];
+            v12.readTr('1. 안녕\n[Photo: hidden]',translated);
+            assert.equal(translated[0].ko,'안녕');
+            assert.equal(v12.parseActivity('```text\nSKIP.\n```').length,0);
+            const wide = v12.photoPayload('z-image-turbo','a backyard pool at dusk',18,()=>0.99);
+            assert(wide.width > wide.height);
+            const street = 'Rainy sidewalk seen from under a convenience store awning, blurred silhouettes walking far ahead near a glowing crosswalk';
+            assert.equal(v12.photoPrompt(street, 14), 'Casual iPhone snapshot from a natural distance, ' + street + ', natural lighting, unedited');
+            assert.equal(v12.photoPrompt(street, 23), 'Casual iPhone snapshot from a natural distance, ' + street + ', at night, low light, unedited, slight grain');
+            assert.doesNotMatch(v12.photoPrompt('an open fridge in a kitchen', 14), /passersby|silhouettes|no people/i);
+            const dormScene = 'Across a scuffed dorm desk toward an unmade bed, a takeout coffee cup tucked beside tangled chargers and a folded towel on a chair';
+            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                if (messages[1].content === '1. Coffee time') return { content: '1. 커피 타임' };
+                assert.match(messages[1].content, /14-26 English words.*Start with the surrounding space.*minor detail or absent.*lifestyle.*Avoid landmarks and signature props.*backs of passersby are fine in public places, but no identifiable faces.*proper nouns/);
+                return { content: '**Alex Miller** @alexm · 10:00\nCoffee time\n[Place: Student Union]\n[Photo: ' + dormScene + ']' };
+            };
+            const countAtStart = v12.get().posts.length;
+            const sendPhoto = v12.api.ConnectionManagerRequestService.sendRequest;
+            let skipMessages;
+            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                if (messages[1].content.includes("<participants>")) return {content: '{"replies":[]}'};
+                skipMessages = messages;
+                return {content: 'SKIP'};
+            };
+            v12.settings().photoAuto = true;
+            assert.equal(await v12.draft('A', false), null);
+            assert.match(skipMessages[0].content, /output only SKIP/);
+            assert.equal(v12.get().posts.length, countAtStart);
+            assert.equal(await v12.draft('A', true), null);
+            assert.doesNotMatch(skipMessages[0].content, /output only SKIP/);
+            v12.api.ConnectionManagerRequestService.sendRequest = sendPhoto;
+            await v12.attachPhoto(targetPost, 'z-image-turbo', 'exhausted', true);
+            remaining = -1;
+            await v12.attachPhoto(targetPost, 'z-image-turbo', 'offline', true);
+            remaining = 1;
+            v12.settings().photoAuto = false;
+            await v12.attachPhoto(targetPost, 'qwen-image-2.0', 'blocked');
+            assert.equal(calls.length, 0);
+            const p = await v12.draft('A', true);
+            assert.equal(p.text, 'Coffee time');
+            assert.equal(p.place, 'Student Union');
+            await v12.attachPhoto(p, 'z-image-turbo', 'duplicate');
+            for (let n=0; n<100 && v12.photoJobs.size; n++) await new Promise(r=>setTimeout(r,10));
+            assert.equal(calls.length, 1);
+            assert(calls[0].prompt.startsWith('Casual iPhone snapshot from a natural distance, ' + dormScene + ', '));
+            assert.equal(p.photoInfo.prompt, calls[0].prompt);
+            assert.equal(p.photoInfo.scene, dormScene);
+            v12.setView({sheet:{t:'photo-info',id:p.id}});
+            const info = v12.sheetHtml();
+            assert(info.includes(dormScene) && info.includes('Z Image Turbo'));
+            v12.setView({sheet:null});
+            assert.match(calls[0].prompt, /unedited(, slight grain)?$/);
+            assert.doesNotMatch(JSON.stringify(calls[0]), /Alex Miller|<character>|<story>|Close to |signature hobby props/);
+            assert([12, 23].some(h => calls[0].prompt === v12.photoPrompt(dormScene, h)));
+            assert.equal(calls[0].nImages, 1);
+            assert.equal(calls[0].negative_prompt, undefined);
+            assert.match(v12.postRow(p), /sw-photo/);
+            assert.match(v12.postRow(p, {detail:true}), /sw-photo/);
+            assert.equal(v12.photoRow({photo:'https://example.com/a.jpg'}), '');
+            assert.equal(readFileSync(join(root, 'test', p.photo)).toString('base64'), pic);
+            assert(!JSON.stringify(p).includes(pic));
+            const stackBefore = v12.getView().stack;
+            p.at = Date.now() - 1000;
+            v12.setView({ stack: [{t:'profile',key:'A',tab:'media'}] });
+            const media = v12.profilePage('A');
+            assert.match(media, /data-tab="media">미디어/);
+            assert.match(media, /sw-media-grid/);
+            assert(media.includes('data-open="' + p.id + '"'));
+            assert(media.includes(p.photo));
+            assert(!v12.profilePage('B').includes(p.photo));
+            const tile = { dataset:{ open:p.id }, matches:sel => sel === 'button[data-open]' };
+            await v12.onClick({target:{closest:() => tile}});
+            assert.equal(v12.getView().stack.at(-1).t, 'thread');
+            assert.equal(v12.getView().stack.at(-1).id, p.id);
+            v12.setView({stack:stackBefore});
+            assert.equal(remaining, 0);
+            assert.match(v12.settingsPage(), /100 \/ 100장 · 소진/);
+            const autoBefore = v12.get().accounts.A.auto;
+            v12.get().accounts.A.auto = true;
+            v12.settings().photoPct = 15;
+            const pick = v12.editSheet('A').match(/data-field="autoPhotoPct">([\s\S]*?)<\/select>/)[1];
+            assert.match(pick, /전체 설정 \(15%\)/);
+            assert.equal((pick.match(/<option /g) || []).length, 17);
+            v12.attach({hidden:true, contains:()=>true, querySelector:()=>null});
+            const pickChance = value => v12.onChange({target:{dataset:{acc:'A',field:'autoPhotoPct'},type:'select-one',value}});
+            pickChance('0');
+            assert.equal(v12.get().accounts.A.autoPhotoPct, 0);
+            pickChance('30');
+            assert.equal(v12.get().accounts.A.autoPhotoPct, 15);
+            pickChance('');
+            assert.equal(v12.get().accounts.A.autoPhotoPct, undefined);
+            v12.attach(null);
+            v12.get().accounts.A.auto = autoBefore;
+            v12.settings().photoPct = 100;
+            console.log('PASS: quota exhausted, offline, resumed, SKIP, profile media, per-account limits');
+            v12.get().posts = v12.get().posts.filter(x => x !== p);
+            for (const tag of ['', '\n[Photo: ]', '\n[Photo: none]', '\n[Photo: 14-26 English words]']) {
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) =>
+                    ({content: messages[1].content.includes('<participants>') ? '{"replies":[]}' : '**Alex Miller** @alexm · 10:00\n퇴근하고 싶다' + tag});
+                const plain = await v12.draft('A', true);
+                assert.equal(plain.text, '퇴근하고 싶다');
+                assert.equal(calls.length, 1);
+                v12.get().posts = v12.get().posts.filter(x => x !== plain);
+            }
+            const multi = 'First\n***\nSecond\n[Photo: pool patio with a hedge and pool chairs]';
+            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) =>
+                ({content: messages[1].content.includes('<participants>') ? '{"replies":[]}' : multi});
+            const before = v12.get().posts.length;
+            v12.settings().photoEnabled = false;
+            await v12.draft('A',true);
+            assert.deepEqual(v12.get().posts.slice(before).map(x=>x.text), ['First','Second']);
+            assert.equal(calls.length,1);
+            v12.get().posts.length = before;
+            remaining = 1;
+            v12.settings().photoEnabled = true;
+            await v12.draft('A',true);
+            for (let n=0; n<100 && v12.photoJobs.size; n++) await new Promise(r=>setTimeout(r,10));
+            const [first,second] = v12.get().posts.slice(before);
+            assert(!first.photo && second.photo);
+            assert.equal(calls.length,2);
+            assert(calls[1].width > calls[1].height);
+            v12.get().posts.length = before;
+            console.log('PASS: metadata hidden when disabled and attached only to the matching post when enabled');
+            console.log('PASS: NanoGPT photo settings, iPhone prompt, upload, original bytes, feed and detail');
+        } finally {
+            for (const [k, flag] of replyFlags) {
+                if (flag === undefined) delete v12.get().accounts[k].autoReply;
+                else v12.get().accounts[k].autoReply = flag;
+            }
+            v12.settings().photoEnabled = false;
+            v12.api.ConnectionManagerRequestService.sendRequest = prevSend;
+            globalThis.fetch = savedFetch;
+        }
+    }
+
+    // 잘못된 대상과 형식 오류가 다른 글에 붙거나 새 원글이 되지 않는다.
+    assert.equal(v12.targetOf({ num: 1, target: 'blairc_typo' }, [targetPost]), null);
+    assert.equal(v12.targetOf({ num: 1, target: 'BLAIRC' }, [targetPost]), targetPost);
+    for (const tag of ['Reply', 'Repost', 'Like']) {
+        const [item] = v12.parseActivity(`**[${tag}： 1 @blairc]**${tag === 'Like' ? '' : ' Okay'}`);
+        assert.equal(item.type, tag.toLowerCase());
+        assert.deepEqual(item.body, tag === 'Like' ? [] : ['Okay']);
+    }
+    for (const raw of ['[Thread: missing] Hi', '[Reply: 1 @blairc]\n[Like: 2 @alexm]', '[Reply: 1 @] Hi', '[Action: Updated bio | "oops"']) {
+        assert.deepEqual(v12.parseActivity(raw), []);
+    }
+    v12.api.ConnectionManagerRequestService.sendRequest = async () => ({ content: '[Thread: #999] Invalid\n***\n[Thread: 0] Invalid' });
+    assert.equal(await v12.draft('A', true), null);
+    assert.equal(v12.get().posts.length, countBefore + 1);
 
     // 8-5) directReply 도중 관계/연결 변경 시 이전 관계 대댓글 폐기
     v12.get().accounts.A.replyKnown = 100;
@@ -1528,6 +1794,181 @@ try {
     v12.unfollow('persona:p1');
     assert.equal(v12.activeKey(), 'me');
     v12.close();
+    // 임시 사용자 폴더에만 생성/삭제를 수행하고 조회 및 생성 모델은 모의 처리한다.
+    const photos = client(new Map(), true, transport('photos'));
+    assert(await photos.loadDb(true));
+    const oldFetch = globalThis.fetch;
+    let generations = 0;
+    try {
+        Object.assign(photos.settings(), { photoEnabled:true, photoAuto:true });
+        assert.equal(photos.settings().photoDailyLimit, 20);
+        assert.equal(photos.settings().photoRetentionDays, 90);
+        const html = photos.settingsPage();
+        assert.match(html, /Switter 활성화[\s\S]*AI 및 번역[\s\S]*data-sec="prompt"[\s\S]*>자동 활동<[\s\S]*>알림<[\s\S]*>본편 참고<[\s\S]*사진 · NanoGPT Pro[\s\S]*>화면<[\s\S]*>고급 설정</);
+        assert.match(html, /하루 자동 생성 한도.*20장 \(추천\)/);
+        assert.match(html, /사진 보관 기간.*90일 \(추천\).*계속 보관/);
+        photos.settings().photoDailyLimit = 1;
+        globalThis.fetch = async (path, opts) => {
+            if (path === '/api/nanogpt/credits') return Response.json({subscription:{active:true, limits:{dailyImages:100},daily_images:{used:generations,remaining:100-generations}}});
+            if (path === '/api/sd/nanogpt/generate') {
+                generations++;
+                return Response.json({ image:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' });
+            }
+            if (path.startsWith('/api/images/')) return oldFetch(url + path, {...opts,headers:{...opts.headers,'X-Test-User':'photos'}});
+            return oldFetch(path,opts);
+        };
+        const a = post('photo-auto'), b = post('photo-manual');
+        photos.get().posts.push(a,b);
+        photos.saveDb();
+        await photos.writeDb();
+        await photos.attachPhoto(a, 'hidream', 'a street', true);
+        assert(a.photo);
+        await photos.attachPhoto(b, 'hidream', 'a street', true);
+        assert.equal(generations,1);
+        assert.equal(photos.autoCount(photos.get()),1);
+        assert.equal(photos.autoCount(photos.get(), 'tomorrow'),0);
+        await photos.attachPhoto(b, 'hidream', 'a street');
+        assert.equal(generations,2);
+        assert(b.photo);
+        const past = Date.now() - 91 * 86400000;
+        a.photoAt = past;
+        b.photoAt = past;
+        b.savedBy = ['persona:a'];
+        const oldPath = join(root,'photos',a.photo);
+        assert.equal(photos.expiredPhotos([a,b],0).length,0);
+        assert.equal(photos.expiredPhotos([a,{...a,id:'copy'}],90).length,0);
+        assert.equal(photos.expiredPhotos([{...a,saved:true}],90).length,0);
+        assert.equal(photos.expiredPhotos([{...a,photo:'/user/images/test.png'}],90).length,0);
+        photos.saveDb();
+        await photos.cleanPhotos();
+        assert.throws(()=>readFileSync(oldPath),{code:'ENOENT'});
+        assert.equal(a.photo,undefined);
+        assert.equal(a.text,post('x').text);
+        assert(readFileSync(join(root,'photos',b.photo)).length > 0);
+        assert.equal(a.photoInfo,undefined);
+        await photos.writeDb();
+        const basePhoto = { ...empty(), posts:[{...post('other-phone')}] };
+        const remotePhoto = copy(basePhoto);
+        remotePhoto.posts[0].photo = b.photo;
+        assert.deepEqual(photos.mergeForSave(basePhoto,empty(),remotePhoto).pendingPhotoDeletes,[b.photo]);
+        assert.deepEqual(photos.mergeForSave(basePhoto,remotePhoto,empty()).pendingPhotoDeletes,[b.photo]);
+        const copyPost = {...post('same-photo'),photo:b.photo};
+        photos.get().posts.push(copyPost);
+        photos.saveDb();
+        await photos.writeDb();
+        photos.removePost(copyPost.id);
+        await photos.writeDb();
+        assert(readFileSync(join(root,'photos',b.photo)).length > 0);
+        await photos.writeDb();
+        const deleted = join(root,'photos',b.photo);
+        photos.settings().photoEnabled = false;
+        photos.removePost(b.id);
+        assert(readFileSync(deleted).length > 0);
+        await photos.writeDb();
+        assert.throws(()=>readFileSync(deleted),{code:'ENOENT'});
+        await photos.writeDb();
+        assert.deepEqual(await photos.unusedPhotos(),[]);
+        const uploadFetch = globalThis.fetch;
+        const during = post('during-upload');
+        photos.get().posts.push(during);
+        photos.settings().photoEnabled = true;
+        let orphan, fail = true;
+        globalThis.fetch = async (path,opts) => {
+            if (path === '/api/images/delete' && fail) return new Response('', {status:503});
+            const res = await uploadFetch(path,opts);
+            if (path === '/api/images/upload') {
+                orphan = (await res.clone().json()).path;
+                photos.removePost(during.id);
+            }
+            return res;
+        };
+        await photos.attachPhoto(during,'hidream','a backyard patio');
+        assert(orphan && !during.photo);
+        await photos.writeDb();
+        assert.deepEqual(photos.get().pendingPhotoDeletes,[orphan]);
+        assert(readFileSync(join(root,'photos',orphan)).length > 0);
+        fail = false;
+        await photos.flushPhotoDeletes();
+        await photos.writeDb();
+        assert.throws(()=>readFileSync(join(root,'photos',orphan)),{code:'ENOENT'});
+        globalThis.fetch = uploadFetch;
+        const wiped = post('wipe-photo');
+        photos.get().posts.push(wiped);
+        await photos.attachPhoto(wiped,'hidream','a backyard patio');
+        assert(wiped.photo);
+        await photos.writeDb();
+        const oldName = 'sw-' + (Date.now()-3600000).toString(36) + 'abcdef';
+        const old = await fetch('/api/images/upload',{method:'POST',headers:headers(),body:JSON.stringify({
+            image:readFileSync(join(root,'photos',wiped.photo)).toString('base64'),format:'png',ch_name:'Switter',filename:oldName
+        })}).then(r=>r.json());
+        assert.deepEqual(await photos.unusedPhotos(),[old.path]);
+        await photos.onClick({target:{closest:()=>({dataset:{act:'wipe'}})}});
+        await photos.writeDb();
+        assert.throws(()=>readFileSync(join(root,'photos',wiped.photo)),{code:'ENOENT'});
+        assert(readFileSync(join(root,'photos',old.path)).length>0);
+        console.log('PASS: upload cancellation, failed removal retry, unused file review and wipe isolation');
+        console.log('PASS: shared photo protection and file deletion after sync with photos off');
+        console.log('PASS: settings order, automatic daily cap, manual generation, retention and bookmark protection');
+
+        // 깨진 사진 404 자동 정리 vs 500 유지 검증
+        const broken404 = post('broken-404');
+        const broken500 = post('broken-500');
+        broken404.photo = '/user/images/Switter/sw-missing404aa.png';
+        broken404.photoModel = 'hidream';
+        broken404.photoAt = Date.now();
+        broken404.photoInfo = { scene: 'cup', prompt: 'cup', width: 100, height: 100 };
+        broken500.photo = '/user/images/Switter/sw-error500aaaa.png';
+        broken500.photoModel = 'hidream';
+        broken500.photoAt = Date.now();
+        photos.get().posts.push(broken404, broken500);
+        let removedEl = 0;
+        globalThis.fetch = async (path, opts) => {
+            if (path === broken404.photo && opts?.method === 'HEAD') return new Response('', { status: 404 });
+            if (path === broken500.photo && opts?.method === 'HEAD') return new Response('', { status: 500 });
+            return uploadFetch(path, opts);
+        };
+        await photos.onMediaError({ target: { tagName: 'IMG', dataset: { photoErr: broken404.id }, classList: { contains: c => c === 'sw-photo' }, remove: () => { removedEl++; } } });
+        await photos.onMediaError({ target: { tagName: 'IMG', dataset: { photoErr: broken500.id }, classList: { contains: c => c === 'sw-photo' }, remove: () => { removedEl++; } } });
+        assert.equal(removedEl, 2);
+        assert(!('photo' in broken404) && !('photoModel' in broken404) && !('photoAt' in broken404) && !('photoInfo' in broken404));
+        assert.equal(broken500.photo, '/user/images/Switter/sw-error500aaaa.png');
+        globalThis.fetch = uploadFetch;
+
+        // 오른쪽 ... 메뉴(글 삭제 / 이미지만 삭제) 및 서버 파일 제거 검증
+        const onlyPhoto = post('del-only-photo');
+        onlyPhoto.text = '글은 남아야 해요';
+        photos.get().posts.push(onlyPhoto);
+        await photos.attachPhoto(onlyPhoto, 'hidream', 'a coffee table');
+        const onlyPhotoPath = onlyPhoto.photo;
+        assert(onlyPhotoPath && readFileSync(join(root, 'photos', onlyPhotoPath)).length > 0);
+        await photos.onClick({ target: { closest: () => ({ dataset: { del: onlyPhoto.id } }) } });
+        assert.equal(photos.getView().sheet?.t, 'post-more');
+        const moreHtml = photos.sheetHtml();
+        assert(moreHtml.includes('이미지만 삭제') && moreHtml.includes('글 삭제'));
+        assert(photos.removePostPhoto(onlyPhoto.id));
+        assert(photos.get().posts.some(x => x.id === onlyPhoto.id && x.text === '글은 남아야 해요'));
+        assert(!('photo' in onlyPhoto) && !('photoInfo' in onlyPhoto));
+        await photos.writeDb();
+        await photos.flushPhotoDeletes();
+        for (let n = 0; n < 50 && photos.get().pendingPhotoDeletes?.includes(onlyPhotoPath); n++) {
+            await new Promise(r => setTimeout(r, 20));
+            await photos.flushPhotoDeletes();
+        }
+        assert.throws(() => readFileSync(join(root, 'photos', onlyPhotoPath)), { code: 'ENOENT' });
+
+        // 공유 메뉴 photo-add 제거, 검색 빈 문구, 프로필 지연 로딩 검증
+        photos.setView({ sheet: { t: 'share', id: onlyPhoto.id } });
+        assert(!photos.sheetHtml().includes('photo-add'));
+        photos.setView({ stack: [{ t: 'find', tab: 'post' }], q: '', sheet: null });
+        assert(photos.findPage().includes('검색어를 입력해 주세요.'));
+        assert(photos.postRow(onlyPhoto).includes('loading="lazy"'));
+        assert(photos.settingsPage().includes('NanoGPT API 키와 Pro 구독이 필요하며'));
+        console.log('PASS: broken photo 404 cleanup, post-more image-only delete, share menu cleanup and UI polish');
+    } finally {
+        photos.close();
+        globalThis.fetch = oldFetch;
+    }
+
     console.log('PASS: v1.2.0/v1.2.1 persona accounts, story rooms/isolation, XML prompts, leak guard, font offset, active hours, likes fixes, inspiration keywords/lorebook, live story canon');
 } finally {
     http.close();

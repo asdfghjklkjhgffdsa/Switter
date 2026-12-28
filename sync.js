@@ -3,8 +3,15 @@ export const empty = () => ({ accounts: {}, posts: [], rels: {}, me: { name: '',
 export const copy = value => JSON.parse(JSON.stringify(value));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const record = v => v && typeof v === 'object' && !Array.isArray(v);
+export function timeoutSignal(ms) {
+    if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+    const ctrl = new AbortController();
+    setTimeout(() => ctrl.abort(), ms);
+    return ctrl.signal;
+}
 export function validate(data) {
     if (!record(data) || !record(data.accounts) || !record(data.me) || !Array.isArray(data.posts)
+        || (data.pendingPhotoDeletes != null && !Array.isArray(data.pendingPhotoDeletes))
         || (data.rels != null && !record(data.rels))
         || data.posts.some(p => !p?.id || typeof p.by !== 'string' || !Number.isFinite(p.at))
         || new Set(data.posts.map(p => p.id)).size !== data.posts.length
@@ -20,7 +27,7 @@ function fields(base, here, there) {
     const result = { ...there };
     for (const k of new Set([...Object.keys(base), ...Object.keys(here)])) {
         if (same(here[k], base[k]) || ['__proto__', 'prototype', 'constructor'].includes(k)) continue;
-        if ((k === 'likedBy' || k === 'savedBy') && (Array.isArray(here[k]) || !(k in here))) {
+        if ((k === 'likedBy' || k === 'savedBy' || k === 'pendingPhotoDeletes') && (Array.isArray(here[k]) || !(k in here))) {
             const bSet = new Set(Array.isArray(base[k]) ? base[k] : []);
             const hArr = Array.isArray(here[k]) ? here[k] : [];
             const hSet = new Set(hArr);
@@ -96,7 +103,7 @@ export function createStore(headers, request = fetch) {
     let owner, known = false, lastTag = '', offset = 0;
     const now = () => Date.now() + offset;
     async function call(url, opts = {}) {
-        const res = await request(url, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000), ...opts });
+        const res = await request(url, { cache: 'no-store', redirect: 'error', signal: timeoutSignal(15000), ...opts });
         const serverTime = Date.parse(res.headers.get('date'));
         if (Number.isFinite(serverTime)) offset = serverTime - Date.now();
         return res;
