@@ -1969,7 +1969,7 @@ try {
         assert.equal(photos.stripExtTags('<div>본문</div>'), '<div>본문</div>');
         assert.equal(photos.stripExtTags('ok <sw_state>close</sw_state>'), 'ok <sw_state>close</sw_state>');
         assert.equal(photos.stripExtTags('ok <story>x</story>'), 'ok <story>x</story>');
-        assert.equal(photos.cleanStoryMessage('안녕 <div>대사</div> <ext-state> no change </ext-state> <memory_log>secret</memory_log>'), '안녕 <div>대사</div>');
+        assert.equal(photos.cleanStoryMessage('안녕 <div>대사</div> <ext-state> kept </ext-state>'), '안녕 <div>대사</div> <ext-state> kept </ext-state>');
         console.log('PASS: broken photo 404 cleanup, post-more image-only delete, share menu cleanup and UI polish');
     } finally {
         photos.close();

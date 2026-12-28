@@ -1152,12 +1152,13 @@ function rememberPostStory(account, plan) {
 }
 
 function cleanStoryMessage(raw) {
-    // 본문을 감싼 HTML과 인라인 스타일은 보존하고, 외부 확장 전용 짝 태그는 제거한다.
-    const base = String(raw || '')
+    // 본문을 감싼 HTML과 인라인 스타일은 보존한다.
+    return String(raw || '')
         .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
-        .replace(/<\s*(style|script)(?=\s|>)(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
-        .replace(/\[\[status\]\][\s\S]*?\[\[\/status\]\]/gi, ' ');
-    return stripExtTags(base).replace(/\s+/g, ' ').trim();
+        .replace(/<\s*(think|thinking|thought|cot|poc|ooc|status|hud|inner|inner_info|scene_info|sola_hud|char_matrix|style|script)(?=\s|>)(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+        .replace(/\[\[status\]\][\s\S]*?\[\[\/status\]\]/gi, ' ')
+        .replace(/<\s*(?:think|thinking|thought|cot|poc)(?=\s|>)[^>]*>[\s\S]*$/gi, ' ')
+        .replace(/\s+/g, ' ').trim();
 }
 function excerptStoryMessage(cleaned, recent = false) {
     const max = recent ? 1400 : 650;
