@@ -214,6 +214,14 @@ https://github.com/asdfghjklkjhgffdsa/Switter
 ## 변경 사항
 
 <details>
+<summary><b>1.3.1 · 외부 확장 태그(참메모리 등) 입출력 자동 정리</b></summary>
+
+- **외부 메모리·상태창 태그 자동 제거**: 본편 대화를 읽을 때와 AI가 글·답글·번역을 생성할 때 `<charm-now> no change </charm-now>` 같은 외부 확장 전용 짝 태그(알려진 사고·상태·메모리 태그 및 `-`/`_` 포함 영문 짝 태그)를 자동으로 덜어 내요.
+- `<3`, `<_<` 같은 이모티콘과 본문 HTML 서식(`<div>`, `<span>` 등), Switter 내부 태그 검사(`<sw_state>`·`<story>` 등)는 그대로 유지돼요.
+
+</details>
+
+<details>
 <summary><b>1.3.0 · 사진 첨부(NanoGPT Pro), 위치 체크인, 미디어 탭, 이미지 저장 개선</b></summary>
 
 - **사진 첨부 (NanoGPT Pro)**: 실리태번의 NanoGPT API 키와 Pro 구독 일일 무료 한도 내에서만 사진을 생성해요(`Z Image Turbo`, `Qwen Image`, `HiDream`, `Chroma`). 하루 자동 생성 한도, 계정별 자동 사진 확률, 보관 기간(북마크 보호), 사용량 조회, 사진 생성 정보(모델·장면·프롬프트), 미사용 사진 선택 삭제를 지원해요.

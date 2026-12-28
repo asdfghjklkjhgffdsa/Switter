@@ -82,7 +82,7 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
             recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, planPostStory, rememberPostStory, splitPostNote, pairContext, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, getStoryMessageLimit, checkNotes, accountHours, validHour, tick,
             connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
-            swBlock, swReference, swRefBlock, swCheckGeneratedText, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
+            swBlock, swReference, swRefBlock, swCheckGeneratedText, stripExtTags, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
             pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_STORY_RULE, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, directPost, directReply,
             onClick, onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
@@ -1963,6 +1963,13 @@ try {
         assert(photos.findPage().includes('검색어를 입력해 주세요.'));
         assert(photos.postRow(onlyPhoto).includes('loading="lazy"'));
         assert(photos.settingsPage().includes('NanoGPT API 키와 Pro 구독이 필요하며'));
+        // 외부 확장 전용 짝 태그 자동 제거 & 일반 글/이모티콘/HTML/내부 태그 보존 검증
+        assert.equal(photos.stripExtTags('오늘 너무 피곤해 <3 <charm-now> no change </charm-now>').trim(), '오늘 너무 피곤해 <3');
+        assert.equal(photos.stripExtTags('hi <_< <status>HP 100</status> <memory_log>abc</memory_log> <영화 제목>').trim(), 'hi <_<   <영화 제목>');
+        assert.equal(photos.stripExtTags('<div>본문</div>'), '<div>본문</div>');
+        assert.equal(photos.stripExtTags('ok <sw_state>close</sw_state>'), 'ok <sw_state>close</sw_state>');
+        assert.equal(photos.stripExtTags('ok <story>x</story>'), 'ok <story>x</story>');
+        assert.equal(photos.cleanStoryMessage('안녕 <div>대사</div> <charm-now> no change </charm-now> <memory_log>secret</memory_log>'), '안녕 <div>대사</div>');
         console.log('PASS: broken photo 404 cleanup, post-more image-only delete, share menu cleanup and UI polish');
     } finally {
         photos.close();
