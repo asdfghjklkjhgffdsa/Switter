@@ -46,11 +46,74 @@ function fields(base, here, there) {
     }
     return result;
 }
+// 소개 원문과 번역은 같은 수정본에서 가져온다. 단순 번역 추가는 원문을 바꾸지 않는다.
+function mergeBio(base, local, remote, result) {
+    const changed = a => a.bio !== base.bio || a.bioUpdatedAt !== base.bioUpdatedAt;
+    const left = changed(local), right = changed(remote);
+    if (!left && !right) return;
+    if (local.bio === remote.bio && local.bioUpdatedAt === remote.bioUpdatedAt) return;
+    // 직접 입력·확인 > 언어 변경에 따른 재작성 > 자동 활동. 이전 버전에는 출처가 없다.
+    const priority = a => {
+        if (a.bioSource === 'auto' || (!a.bioSource && a.autoBio === true)) return 0;
+        return a.bioSource === 'rewrite' ? 1 : 2;
+    };
+    const blocked = (a, other) => priority(a) === 0 &&
+        (other.lang !== base.lang && other.lang !== a.lang || (other.autoBio === false && base.autoBio !== false));
+    let winner;
+    if (!left) winner = blocked(remote, local) ? local : remote;
+    else if (!right) winner = blocked(local, remote) ? remote : local;
+    else if (priority(local) !== priority(remote)) winner = priority(local) > priority(remote) ? local : remote;
+    else winner = (local.bioUpdatedAt || 0) > (remote.bioUpdatedAt || 0) ? local : remote;
+    for (const field of ['bio', 'bioKo', 'bioUpdatedAt', 'bioSource']) {
+        if (Object.hasOwn(winner, field)) result[field] = winner[field];
+        else delete result[field];
+    }
+}
+// 본편 식별자(storyGenSig)와 생성 횟수(storyGenCount)를 한 쌍으로 병합한다.
+function mergeStoryGen(base, local, remote, result) {
+    const changed = (a) => a.storyGenSig !== base.storyGenSig || a.storyGenCount !== base.storyGenCount;
+    const left = changed(local), right = changed(remote);
+    if (!left && !right) return;
+    const assign = (sig, count) => {
+        if (sig === undefined) delete result.storyGenSig; else result.storyGenSig = sig;
+        if (count === undefined) delete result.storyGenCount; else result.storyGenCount = count;
+    };
+    if (left && !right) return assign(local.storyGenSig, local.storyGenCount);
+    if (!left && right) return assign(remote.storyGenSig, remote.storyGenCount);
+    if (local.storyGenSig === remote.storyGenSig) {
+        return assign(local.storyGenSig, Math.max(Number(local.storyGenCount) || 0, Number(remote.storyGenCount) || 0));
+    }
+    const localNewSig = local.storyGenSig !== base.storyGenSig;
+    const remoteNewSig = remote.storyGenSig !== base.storyGenSig;
+    if (localNewSig && !remoteNewSig) return assign(local.storyGenSig, local.storyGenCount);
+    if (!localNewSig && remoteNewSig) return assign(remote.storyGenSig, remote.storyGenCount);
+    return assign(remote.storyGenSig, remote.storyGenCount);
+}
+// 게시글 원문·번역 충돌 방지: 원문이 다른 기기에서 바뀌었거나 양쪽이 번역을 동시에 고친 경우 서버에 먼저 확정된 번역을 우선한다.
+function mergePostKo(prev, local, remote, merged) {
+    const localTextChanged = local.text !== prev.text;
+    const remoteTextChanged = remote.text !== prev.text;
+    if (remoteTextChanged && !localTextChanged) {
+        if (Object.hasOwn(remote, 'ko')) merged.ko = remote.ko; else delete merged.ko;
+        if (Object.hasOwn(remote, 'koUpdatedAt')) merged.koUpdatedAt = remote.koUpdatedAt; else delete merged.koUpdatedAt;
+        return;
+    }
+    const localKoChanged = local.ko !== prev.ko;
+    const remoteKoChanged = remote.ko !== prev.ko;
+    if (localKoChanged && remoteKoChanged && local.ko !== remote.ko) {
+        if (Object.hasOwn(remote, 'ko')) merged.ko = remote.ko; else delete merged.ko;
+        if (Object.hasOwn(remote, 'koUpdatedAt')) merged.koUpdatedAt = remote.koUpdatedAt; else delete merged.koUpdatedAt;
+    }
+}
 export function merge(base, here, there) {
     const { posts: old, ...b } = base, { posts: local, ...l } = here, { posts: remote, ...r } = there;
     const merged = fields(b, l, r);
     // Releasing an expired claim must never clear the next device's reservation.
     for (const [k, a] of Object.entries(r.accounts)) {
+        if (b.accounts[k] && l.accounts[k] && merged.accounts[k]) {
+            mergeBio(b.accounts[k], l.accounts[k], a, merged.accounts[k]);
+            mergeStoryGen(b.accounts[k], l.accounts[k], a, merged.accounts[k]);
+        }
         if (a.job && a.job !== b.accounts[k]?.job && merged.accounts[k]) {
             Object.assign(merged.accounts[k], { job: a.job, busyUntil: a.busyUntil, nextAt: a.nextAt });
         }
@@ -60,7 +123,11 @@ export function merge(base, here, there) {
     for (const p of local) {
         const prev = before.get(p.id), other = rows.get(p.id);
         if (!prev && !other) rows.set(p.id, p);
-        if (prev && other && !same(prev, p)) rows.set(p.id, fields(prev, p, other));
+        if (prev && other && !same(prev, p)) {
+            const nextPost = fields(prev, p, other);
+            mergePostKo(prev, p, other, nextPost);
+            rows.set(p.id, nextPost);
+        }
         before.delete(p.id);
     }
     for (const id of before.keys()) rows.delete(id);
@@ -95,9 +162,20 @@ const FILE = 'switter-v2.json', LOCK = 'switter-write-v2.json', INTENT = 'switte
 const id = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
 function encode(obj) {
     const bytes = new TextEncoder().encode(JSON.stringify(obj));
-    let raw = '';
-    for (let i = 0; i < bytes.length; i += 16384) raw += String.fromCharCode(...bytes.subarray(i, i + 16384));
-    return btoa(raw);
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+    // Standard padded Base64, including older WebViews without Uint8Array.toBase64.
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const out = new Uint8Array(4 * Math.ceil(bytes.length / 3));
+    for (let i = 0, j = 0; i < bytes.length; i += 3) {
+        const block = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+        out[j++] = alphabet.charCodeAt(block >>> 18);
+        out[j++] = alphabet.charCodeAt((block >>> 12) & 63);
+        out[j++] = alphabet.charCodeAt((block >>> 6) & 63);
+        out[j++] = alphabet.charCodeAt(block & 63);
+    }
+    if (bytes.length % 3) out[out.length - 1] = 61; // '='
+    if (bytes.length % 3 === 1) out[out.length - 2] = 61;
+    return new TextDecoder().decode(out);
 }
 export function createStore(headers, request = fetch) {
     let owner, known = false, lastTag = '', offset = 0;

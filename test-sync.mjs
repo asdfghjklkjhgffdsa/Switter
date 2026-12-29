@@ -26,6 +26,34 @@ two.posts = [];
 assert.equal(merge(original, mobile, two).posts.length, 0);
 console.log('PASS: import, deduplication, per-field edits, deleted threads');
 
+{
+    const base = copy(original);
+    Object.assign(base.accounts.A, { bio: 'old', bioUpdatedAt: 1, autoBio: true });
+    const edit = patch => {
+        const state = copy(base);
+        Object.assign(state.accounts.A, patch);
+        return state;
+    };
+    const manual = edit({ bio: 'manual', bioUpdatedAt: 2, bioSource: 'manual', autoBio: false });
+    const auto = edit({ bio: 'auto', bioKo: '자동', bioUpdatedAt: 3, bioSource: 'auto', followers: 432 });
+    const translated = edit({ bioKo: '이전 번역' });
+    const confirmed = edit({ bio: 'approved', bioUpdatedAt: 2, bioSource: 'confirmed', bioKo: '승인' });
+    for (const [first, second, expected] of [
+        [manual, auto, { ...manual.accounts.A, followers: 432 }],
+        [manual, edit({ bio: 'rewrite', bioSource: 'rewrite', bioUpdatedAt: 4 }), manual.accounts.A],
+        [manual, translated, manual.accounts.A],
+        [confirmed, auto, { ...confirmed.accounts.A, followers: 432 }],
+        [confirmed, translated, confirmed.accounts.A],
+        [edit({lang:'Korean'}), auto, { ...base.accounts.A, lang:'Korean', followers: 432 }],
+        [edit({autoBio:false}), auto, { ...base.accounts.A, autoBio:false, followers: 432 }],
+        [translated, edit({home:'Paris'}), { ...translated.accounts.A, home:'Paris' }],
+    ]) {
+        assert.deepEqual(merge(base, first, second).accounts.A, expected);
+        assert.deepEqual(merge(base, second, first).accounts.A, expected);
+    }
+    console.log('PASS: two-device bio conflicts, translation ownership, language and autoBio changes');
+}
+
 const firstLike = copy(original), secondLike = copy(original);
 Object.assign(firstLike.posts[0], { likedBy: ['A'], likedAt: { A: 100 } });
 Object.assign(secondLike.posts[0], { likedBy: ['B'], likedAt: { B: 200 } });
@@ -66,31 +94,102 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
     const api = { getRequestHeaders: headers, extensionSettings: {}, characters: [], getThumbnailUrl: (t, f) => `/thumb/${t}/${f}`, eventSource: { on() {} }, eventTypes: {} };
     const code = source.replace(/^import .*$/gm, '').replaceAll('import.meta.url', JSON.stringify(import.meta.url));
     const stub = { getElementById() {}, addEventListener() {} };
+    api.testDocument = stub;
     const stubs = {
         empty, copy, merge, importLegacy, validate, timeoutSignal, createStore: h => createStore(h, backend),
         KEYWORD_POOLS, GENERAL_KEYWORD_CATEGORIES, getKeywordTimePool,
         SillyTavern: { getContext: () => api, libs: { localforage: lf } },
-        user_avatar: userAvatar, document: stub, window: stub, confirm: () => accept,
+        stRuntime: { isGenerating: () => api.generating },
+        user_avatar: userAvatar, document: stub, window: stub, confirm: message => api.confirmBio?.(message) ?? accept,
         Image: class {}, matchMedia: () => ({}), setInterval() {}, setTimeout(callback, delay) {
+            if (delay === 120_000 && api.onMainTimeout) return api.onMainTimeout(callback);
+            if (delay === 600_000 && api.onWaitLimit) return api.onWaitLimit(callback);
             if (delay !== 15000) return setTimeout(callback, delay);
         },
     };
     return Function(...Object.keys(stubs), code + `
-        return { api: ctx(), settings, autoCount, mergeForSave, removePost, removePostPhoto, onMediaError, unusedPhotos, flushPhotoDeletes, replyText, expiredPhotos, cleanPhotos, refreshPhotoUsage, autoPhotoChance, photoModelFor, photoPrompt, photoPayload, photoJobs, photoRow, attachPhoto, makeReplies, parseActivity, targetOf, draft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
-            follow, unfollow, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES,
-            activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
+        return { api: ctx(), settings, autoCount, mergeForSave, removePost, removePostPhoto, onMediaError, unusedPhotos, flushPhotoDeletes, replyText, expiredPhotos, cleanPhotos, refreshPhotoUsage, autoPhotoChance, photoModelFor, photoPrompt, photoPayload, photoJobs, photoRow, attachPhoto, makeReplies, parseActivity, targetOf, draft, toggleDraft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
+            follow, unfollow, full, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES, fullNameOf, autoRelationInfo, nameEvidence, hasMutualNameReference, hasNameCollision, sharedLorebooks, sharedCharacterReferences, clearRelationCaches, clearStoryCaches, getRelationIndex, replyChance, pickRepliers,
+            buildPostIndex, withRenderLookups, postIndex, threadTree, activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
-            recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, planPostStory, rememberPostStory, splitPostNote, pairContext, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, getStoryMessageLimit, checkNotes, accountHours, validHour, tick,
+            recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, storyMetaOf, calcStoryChance, buildStoryRefs, buildStoryRanges, buildStoryPromptBlock, planStoryByTokens, excerptStoryLineToTokens, estimateStoryTokens, getStoryTokenLimit, rememberPostStory, splitPostNote, pairContext, pairNotes, noteKey, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, checkNotes, accountHours, validHour, tick,
             connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
-            swBlock, swReference, swRefBlock, swCheckGeneratedText, stripExtTags, withInject, peopleBlock, swExampleBlock, readTr, applySwitterFontSize,
-            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_STORY_RULE, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
-            findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, directPost, directReply,
+            swBlock, swReference, swRefBlock, swCheckGeneratedText, stripExtTags, generateRawIsolated, setMainBusy, waitMainIdle, withInject, peopleBlock, swExampleBlock, readTr, confirmedGenderOf, DEFAULT_TR_PROMPT, renderTextWithMentions, formatMentionsPlain, resolveOutgoingMentions, searchMentionAccounts, extractMentionHandles, mentionsHandle, adjustPicksForEdit, syncMentionPicks, applySwitterFontSize, llm,
+            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_TIME_RULE, FULL_TIME, SW_STORY_COMMON_RULE, SW_STORY_LATEST_RULE, SW_STORY_FREE_RULE, SW_STORY_REPLY_RULE, STORY_BLOCK_PREFIX, STORY_FRESH_POSTS, STORY_TOKEN_PRESETS, STORY_TOKENS_DEFAULT, STORY_FETCH_LIMIT, MASTER_PASSWORD, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
+            findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, voiceOf, lineType, directPost, directReply,
+            canAutoBio, translateBio, bioTranslationRow, retryBioTranslation,
             onClick, onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
             close: () => clearTimeout(saveTimer) };
     `)(...Object.values(stubs));
 }
 import { validate } from './sync.js';
 try {
+    // Phase 1: compare with the old scan semantics, including hidden and nested rows.
+    {
+        const c = client(), d = c.get(), now = Date.now();
+        d.offAt = now - 500;
+        d.me = { name: '나', handle: 'mine' };
+        d.accounts.A = { name: '민수', handle: 'ABC' };
+        d.posts = [
+            { id: 'root', by: 'me', at: now - 900, text: '@abc' },
+            { id: 'r', by: 'A', rootId: 'root', parentId: 'root', at: now - 800, text: 'r' },
+            { id: 'rr', by: 'A', rootId: 'root', parentId: 'r', at: now - 700, text: 'rr' },
+            { id: 'auto', by: 'A', rootId: 'root', parentId: 'root', at: now - 200 },
+            { id: 'manual', by: 'A', manual: true, rootId: 'root', parentId: 'root', at: now - 100 },
+            { id: 'future', by: 'me', rootId: 'root', at: now + 90000 },
+            { id: 'rt', by: 'me', repostOf: 'root', at: now - 100 },
+            { id: 'quote', by: 'A', repostOf: 'root', at: now - 800, text: 'quote' },
+            { id: 'delayed', by: 'A', repostOf: 'root', at: now + 90000 },
+        ];
+        for (const at of [now - 1000, now, now + 100000]) for (const me of ['me', 'A']) {
+            const idx = c.buildPostIndex(d.posts, me, at);
+            const visible = p => p.at <= at && !(d.offAt && p.by !== 'me' && !p.manual && p.at > d.offAt);
+            for (const row of d.posts) {
+                assert.equal(idx.byId.get(row.id), row);
+                assert.deepEqual(idx.replies.get(row.id) || [], d.posts.filter(x => x.rootId === row.id && visible(x)));
+                const rts = d.posts.filter(x => x.repostOf === row.id && visible(x));
+                assert.equal(idx.reposts.get(row.id) || 0, rts.length);
+                assert.equal(idx.mine.has(row.id), rts.some(x => x.by === me && !x.text));
+            }
+        }
+        const html = c.actsHtml(d.posts[0]);
+        c.withRenderLookups(() => {
+            const first = c.postIndex();
+            assert.equal(c.actsHtml(d.posts[0]), html);
+            assert.equal(c.postIndex(), first);
+            assert.deepEqual(c.threadTree('root').map(([p]) => p.id), ['r', 'rr', 'manual']);
+            assert.equal(c.formatMentionsPlain('@abc @ABC.'), '@민수 @민수.');
+            assert.throws(() => c.withRenderLookups(() => { throw Error('nested'); }), /nested/);
+            assert.equal(c.postIndex(), first);
+        });
+        d.accounts.A.handle = 'newid';
+        d.offAt = 0;
+        d.posts = d.posts.filter(x => x.id !== 'rt');
+        c.withRenderLookups(() => {
+            assert.equal(c.formatMentionsPlain('@abc @newid'), '@abc @민수');
+            assert.equal(c.postIndex().mine.has('root'), false);
+            assert.equal(c.postIndex().replies.get('root').length, 4);
+        });
+        c.close();
+        console.log('PASS: render index, visibility, identity, nested replies, mention scope');
+    }
+    {
+        const syncSource = readFileSync(new URL('./sync.js', import.meta.url), 'utf8');
+        const body = syncSource.slice(syncSource.indexOf('function encode('), syncSource.indexOf('export function createStore'));
+        const check = Function('TextEncoder', body + '\nreturn encode;');
+        const encoders = [TextEncoder, class extends TextEncoder {
+            encode(v) { const bytes = super.encode(v); Object.defineProperty(bytes, 'toBase64', {value: undefined}); return bytes; }
+        }, class extends TextEncoder {
+            encode(v) { const bytes = super.encode(v); Object.defineProperty(bytes, 'toBase64', {value: () => Buffer.from(bytes).toString('base64')}); return bytes; }
+        }];
+        for (const encoder of encoders) {
+            const encode = check(encoder);
+            for (const value of ['', 'a', 'ab', 'abc', '김민수😊', 'e\u0301', {text:'줄\n따옴표"\\'}, ...[16381,16382,16383,16384,16385,100000].map(n => '가'.repeat(n))]) {
+                assert.equal(encode(value), Buffer.from(JSON.stringify(value), 'utf8').toString('base64'));
+            }
+        }
+        console.log('PASS: Base64 native dispatch and fallback byte parity');
+    }
     const a = createStore(headers, transport()), b = createStore(headers, transport());
     assert.equal(await a.load(), null);
     const legacy = new Map([['switter:v1', copy(original)]]);
@@ -263,8 +362,8 @@ try {
     await model.makeReplies(mine);
     assert.equal(prompts.length, 1);
     const [system, user] = prompts[0];
-    assert.match(system.content, /linked persona account belongs to the same person/);
-    assert.match(system.content, /standalone personal account is independent/);
+    assert.match(system.content, /Linked persona = same person from the main story/);
+    assert.match(system.content, /standalone account = independent/);
     assert.match(user.content, /@social .*user's SNS account/);
     assert.match(user.content, /Friend of Alice/);
     assert.match(user.content, /Knows Sam/);
@@ -277,7 +376,7 @@ try {
         throw Error('stop before posting');
     };
     await assert.rejects(model.draft('A'), /stop before posting/);
-    assert.match(prompts[2][1].content, /<rules>[\s\S]*standalone personal account is independent/);
+    assert.match(prompts[2][1].content, /<rules>[\s\S]*standalone account = independent/);
     assert.match(prompts[2][1].content, /@social .*user's standalone SNS account/);
     actors[0].description = '## SPEECH\nVOICE_MARKER';
     actors[0].mes_example = '<START>VOICE_MARKER';
@@ -287,7 +386,7 @@ try {
     );
     await assert.rejects(model.draft('A'), /stop before posting/);
     const oncePrompt = prompts.at(-1)[1].content;
-    for (const marker of ['VOICE_MARKER', 'OWN_MARKER', 'BACK_MARKER', 'Maintain each character']) {
+    for (const marker of ['VOICE_MARKER', 'OWN_MARKER', 'BACK_MARKER', "Keep each character's era"]) {
         assert.equal(oncePrompt.split(marker).length, 2, marker);
     }
     assert.doesNotMatch(oncePrompt, /<story>|<sw_state>|<examples>/);
@@ -342,6 +441,7 @@ try {
     assert.equal(pAcc.autoReply, false);
     assert.equal(pAcc.autoLike, false);
     assert.equal(pAcc.autoRepost, false);
+    assert.equal(pAcc.autoBio, false);
     assert.equal(v12.who('persona:p1').name, 'Elizabeth Park');
     assert.equal(v12.isLinkedPair('A', 'persona:p1'), true);
     assert.equal(v12.knows('A', 'persona:p1'), true);
@@ -432,10 +532,10 @@ try {
         const p1 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.35);
         const p2 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.65);
         const p3 = v12.pickPostLengthPlan('A', v12.get().accounts.A, () => 0.95);
-        assert.equal(p0.tier, 'tiny'); assert(p0.maxChars >= 35 && p0.maxChars <= 75); assert.match(p0.rule, /Length feel for this post: super brief/);
-        assert.equal(p1.tier, 'short'); assert(p1.maxChars >= 100 && p1.maxChars <= 160); assert.match(p1.rule, /Length feel for this post: short and casual/);
-        assert.equal(p2.tier, 'medium'); assert(p2.maxChars >= 200 && p2.maxChars <= 290); assert.match(p2.rule, /Length feel for this post: a bit fuller/);
-        assert.equal(p3.tier, 'long'); assert(p3.maxChars >= 320 && p3.maxChars <= 460); assert.match(p3.rule, /Length feel for this post: a longer, unhurried thought/);
+        assert.equal(p0.tier, 'tiny'); assert(p0.maxChars >= 35 && p0.maxChars <= 75); assert.match(p0.rule, /^Under ~\d+ chars\.$/);
+        assert.equal(p1.tier, 'short'); assert(p1.maxChars >= 100 && p1.maxChars <= 160); assert.match(p1.rule, /^Under ~\d+ chars\.$/);
+        assert.equal(p2.tier, 'medium'); assert(p2.maxChars >= 200 && p2.maxChars <= 290); assert.match(p2.rule, /^Around 170–\d+ chars\.$/);
+        assert.equal(p3.tier, 'long'); assert(p3.maxChars >= 320 && p3.maxChars <= 460); assert.match(p3.rule, /^Around 280–\d+ chars\.$/);
     } finally {
         Date.now = origDateNow;
         if (prevTz === undefined) delete v12.get().accounts.A.tz;
@@ -617,7 +717,7 @@ try {
     assert.match(edHtml, /기본 설정 \(영어\)/);
     assert.match(edHtml, /본편 대화 참고/);
     assert.match(edHtml, /참고할 캐릭터/);
-    assert.match(edHtml, /최근 대화 개수/);
+    assert.match(edHtml, /본편 참고 분량/);
     assert.match(edHtml, /Alex Miller/);
     assert.match(edHtml, /페르소나 카드 확인 및 수정/);
     assert.doesNotMatch(edHtml, /관계 설정/);
@@ -641,7 +741,7 @@ try {
     v12.get().accounts['persona:p1'].storyRef = false;
     const edStoryOff = v12.editSheet('persona:p1');
     assert.doesNotMatch(edStoryOff, /참고할 캐릭터/);
-    assert.doesNotMatch(edStoryOff, /최근 대화 개수/);
+    assert.doesNotMatch(edStoryOff, /본편 참고 분량/);
     assert.deepEqual(v12.get().accounts['persona:p1'].storyChars, ['A', 'B', 'C']); // 기존 선택값 보존
     v12.get().accounts['persona:p1'].storyRef = true;
     const origFetch = globalThis.fetch;
@@ -672,10 +772,10 @@ try {
         assert.match(du, /\[Recent chat with Alex Miller\]/);
         assert.match(du, /\[Recent chat with Blair Carter\]/);
         assert.match(du, /Keep each relationship, conversation and promise distinct/);
-        assert.match(du, /Multiple romantic relationships may coexist/);
+        assert.match(du, /Separate relationships may coexist independently/);
         assert.doesNotMatch(du, /anti_echo/i);
         assert.doesNotMatch(source, /anti_echo|distinctive phrasing/i);
-        assert.match(du, /including earlier events and small details/);
+        assert.match(du, /React to the real tension, feeling, or moment in \[Latest\]/);
         assert.match(du, /<people>/);
         assert.match(du, /<rules>/);
     } finally { globalThis.fetch = origFetch; }
@@ -750,11 +850,18 @@ try {
     delete v12.get().accounts.A.persona;
 
     // 8) v1.2.1 통합 회귀: 본편 채팅방/페르소나 격리, 복수 연결, 수동 OFF 존중, XML·유출 차단, 폰트 이전, 좋아요·활동 시간
-    // 8-1) getStoryMessageLimit(0 유효) & distributeStoryMsgs 상한 초과 금지
-    assert.equal(v12.getStoryMessageLimit({ storyRef: false, storyMsgs: 50 }, { memoryMsgs: 20 }), 0);
-    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: 0 }, { memoryMsgs: 20 }), 0);
-    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: null }, { memoryMsgs: 12 }), 12);
-    assert.equal(v12.getStoryMessageLimit({ storyRef: true, storyMsgs: null }, { memoryMsgs: 0 }), 0);
+    // 8-1) 구버전 memoryMsgs: 0 설정 마이그레이션 보존 & distributeStoryMsgs 상한 초과 금지
+    {
+        const prevExt = v12.api.extensionSettings.switter;
+        v12.api.extensionSettings.switter = { memoryMsgs: 0 };
+        const migratedOff = v12.settings();
+        assert.equal(migratedOff.storyTokens, 0, 'legacy memoryMsgs: 0 must migrate to storyTokens: 0');
+        assert.equal(v12.getStoryTokenLimit({}, migratedOff), 0);
+        v12.api.extensionSettings.switter = { memoryMsgs: 20 };
+        const migratedOn = v12.settings();
+        assert.equal(migratedOn.storyTokens, v12.STORY_TOKENS_DEFAULT);
+        v12.api.extensionSettings.switter = prevExt;
+    }
     assert.deepEqual(v12.distributeStoryMsgs(1, 3), [1, 0, 0]);
     assert.deepEqual(v12.distributeStoryMsgs(0, 3), [0, 0, 0]);
 
@@ -860,13 +967,13 @@ try {
     };
     await v12.draft('A', true);
     await v12.draft('A', true);
-    assert.match(offPrompts[0][1].content, /Do not reply to other posts this time\./);
-    assert.match(offPrompts[0][1].content, /Do not like posts this time\./);
-    assert.match(offPrompts[0][1].content, /Do not repost or quote-repost this time\./);
+    assert.match(offPrompts[0][0].content, /Write exactly ONE original post/);
+    assert.doesNotMatch(offPrompts[0][1].content, /Write exactly ONE original post/);
+    assert.doesNotMatch(offPrompts[0][1].content, /Do not reply to other posts this time\./);
     const addedPosts = v12.get().posts.slice(countBefore);
     assert.equal(addedPosts.length, 1);
     assert.equal(addedPosts[0].text, 'Fresh original');
-    assert.match(offPrompts[0][0].content, /\[Place: short venue name\]/);
+    assert.match(offPrompts[0][0].content, /\[Place: short place or spot\]/);
     assert.equal(addedPosts[0].place, 'Campus Cafe');
     assert.match(v12.postRow(addedPosts[0]), /sw-place.*Campus Cafe/);
     assert.match(v12.postRow(addedPosts[0], {detail:true}), /sw-place.*Campus Cafe/);
@@ -987,7 +1094,7 @@ try {
             v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
                 if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
                 if (messages[1].content === '1. Coffee time') return { content: '1. 커피 타임' };
-                assert.match(messages[1].content, /14-26 English words.*Start with the surrounding space.*minor detail or absent.*lifestyle.*Avoid landmarks and signature props.*backs of passersby are fine in public places, but no identifiable faces.*proper nouns/);
+                assert.match(messages[1].content, /14–26 English words.*surrounding space.*lifestyle.*Avoid close-ups of food\/objects.*landmarks.*identifiable faces.*names.*style tags/);
                 return { content: '**Alex Miller** @alexm · 10:00\nCoffee time\n[Place: Student Union]\n[Photo: ' + dormScene + ']' };
             };
             const countAtStart = v12.get().posts.length;
@@ -1078,21 +1185,37 @@ try {
                 assert.equal(calls.length, 1);
                 v12.get().posts = v12.get().posts.filter(x => x !== plain);
             }
-            const multi = 'First\n***\nSecond\n[Photo: pool patio with a hedge and pool chairs]';
-            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) =>
-                ({content: messages[1].content.includes('<participants>') ? '{"replies":[]}' : multi});
+            // 자동 사진 OFF일 때는 복수 원글 가능, 자동 사진 ON(당첨)일 때는 프롬프트·응답 처리 모두 원글 1개 + 사진 첨부로 통일.
+            const multiNoPhoto = 'First\n***\nSecond';
+            const multiWithPhoto = 'First\n[Photo: pool patio with a hedge and pool chairs]\n***\nSecond';
+            const autoPhotoPrompts = [];
+            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                if (messages[0].content.includes('Translate posts and replies')) return { content: '1. 첫 번째' };
+                autoPhotoPrompts.push(messages);
+                return { content: v12.settings().photoEnabled ? multiWithPhoto : multiNoPhoto };
+            };
             const before = v12.get().posts.length;
             v12.settings().photoEnabled = false;
-            await v12.draft('A',true);
+            await v12.draft('A',false);
             assert.deepEqual(v12.get().posts.slice(before).map(x=>x.text), ['First','Second']);
             assert.equal(calls.length,1);
             v12.get().posts.length = before;
             remaining = 1;
             v12.settings().photoEnabled = true;
-            await v12.draft('A',true);
+            const prevPhotoAuto = v12.settings().photoAuto;
+            const prevDailyCap = v12.settings().photoDailyLimit;
+            v12.settings().photoAuto = true;
+            v12.settings().photoDailyLimit = 100;
+            await v12.draft('A',false);
             for (let n=0; n<100 && v12.photoJobs.size; n++) await new Promise(r=>setTimeout(r,10));
-            const [first,second] = v12.get().posts.slice(before);
-            assert(!first.photo && second.photo);
+            v12.settings().photoAuto = prevPhotoAuto;
+            v12.settings().photoDailyLimit = prevDailyCap;
+            const autoPhotoPosts = v12.get().posts.slice(before);
+            assert.equal(autoPhotoPosts.length, 1);
+            assert(autoPhotoPosts[0].text === 'First' && autoPhotoPosts[0].photo);
+            assert.match(autoPhotoPrompts.at(-1)[0].content, /Write exactly ONE original post/);
+            assert.match(autoPhotoPrompts.at(-1)[0].content, /SKIP/);
             assert.equal(calls.length,2);
             assert(calls[1].width > calls[1].height);
             v12.get().posts.length = before;
@@ -1370,8 +1493,8 @@ try {
             assert(kwPrompt.includes(v12.SW_LORE_RULE));
             assert(kwPrompt.includes(v12.SW_KEYWORD_INSPIRATION_RULE));
             assert(!kwPrompt.includes(v12.SW_LORE_INSPIRATION_RULE));
-            assert(kwPrompt.includes('Already posted (use #number only for a genuine Thread update)'));
-            assert(kwPrompt.includes('Revisit a topic with a new detail or perspective'));
+            assert(kwPrompt.includes('Already posted:\n') && !kwPrompt.includes('genuine Thread update'));
+            assert(kwPrompt.includes('Vary your angle and rhythm'));
             assert(!kwPrompt.includes(KEYWORD_POOLS.daily.slice(0, 5).join(' ')));
             const kwTrCalls = trCalls.slice(trBeforeKw);
             assert(kwTrCalls.every(m => !m[1].content.includes('<inspiration>')));
@@ -1422,7 +1545,7 @@ try {
             v12.get().accounts.A.replyKnown = 100;
             await v12.makeReplies({ id: 'insp_mp', by: 'persona:p1', text: 'hi', ko: '', at: Date.now() - 1000, likes: 0 });
             assert(replyCalls.every(m => !m[1].content.includes('<inspiration>')));
-            if (replyCalls.length) assert(replyCalls.every(m => m[0].content.includes('never recite, summarize, or explain them')));
+            if (replyCalls.length) assert(replyCalls.every(m => m[0].content.includes('Bios/lore are silent context; never recite them.')));
         } finally {
             Math.random = origRand;
             v12.api.ConnectionManagerRequestService.sendRequest = origSend2;
@@ -1589,10 +1712,1389 @@ try {
         assert.match(draftPrompt10, /Each chat runs oldest to newest/);
         assert.match(draftPrompt10, /We are breaking up right now\. Goodbye\./);
         assert.match(draftPrompt10, /<persona>\s*Elizabeth Park/);
-        assert.match(draftPrompt10, /own era, world, culture, knowledge and values/);
+        assert.match(draftPrompt10, /Keep each character's era, world, and values intact/);
         assert.doesNotMatch(draftPrompt10, /hidden chain|private inner|private hud|OLIVIA_STRICT_SECRET/);
-        assert(draftPrompt10.includes(v12.SW_STORY_RULE));
-        assert.match(draftPrompt10, /latest exchanges in each chat override older relationship labels/);
+        assert(draftPrompt10.includes(v12.SW_STORY_COMMON_RULE));
+        assert(draftPrompt10.includes(v12.SW_STORY_LATEST_RULE));
+        assert(!draftPrompt10.includes(v12.SW_STORY_REPLY_RULE));
+        assert(draftPrompt10.includes(v12.SW_TIME_RULE));
+        assert.equal(v12.FULL_TIME.year, undefined);
+        assert.match(draftPrompt10, /Treat gaps as unknown\. Never invent past conversations, events, promises or relationship changes/);
+        assert.match(draftPrompt10, /Latest exchanges override older relationship labels, boundaries and terms of address/);
+        assert.match(draftPrompt10, /Avoid padding/);
+        assert.doesNotMatch(draftPrompt10, /side remark|unpacking a moment or tangent/);
+        const storyIdx10 = draftPrompt10.indexOf('<story>');
+        assert(storyIdx10 >= 0);
+        for (const prevTag of ['<history>', '<timeline>', '<inspiration>']) {
+            const idx = draftPrompt10.indexOf(prevTag);
+            if (idx >= 0) assert(storyIdx10 > idx, `<story> should appear after ${prevTag}`);
+        }
+        const voiceIdx10 = draftPrompt10.indexOf('<voice>');
+        if (voiceIdx10 >= 0) assert(storyIdx10 < voiceIdx10, '<story> should appear before <voice>');
+        const rulesText10 = draftPrompt10.slice(draftPrompt10.indexOf('<rules>'));
+        const kwRuleIdx10 = rulesText10.indexOf(v12.SW_KEYWORD_INSPIRATION_RULE);
+        const storyRuleIdx10 = rulesText10.indexOf(v12.SW_STORY_COMMON_RULE);
+        if (kwRuleIdx10 >= 0) assert(storyRuleIdx10 > kwRuleIdx10, 'SW_STORY_COMMON_RULE should appear after SW_KEYWORD_INSPIRATION_RULE in <rules>');
+
+        // 10-c2) 동적 본편 확률 표(3단계) · 배경 기억(5,000자) · 과거/최신 분기 · 버그 5건 회귀 · genInfo · 마스터 모드 UI
+        {
+            const baseNow = Date.UTC(2026, 11, 29, 12, 0, 0);
+            const H = 3600_000, D = 86400_000;
+            for (const age of [2 * H, 2 * D, 5 * D, 10 * D, 45 * D]) {
+                for (const count of [0, 1]) {
+                    const autoC = v12.calcStoryChance({ hasStory: true, lastStoryAt: baseNow - age, storyCount: count, force: false, now: baseNow });
+                    assert.equal(autoC.policy, 'fresh');
+                    assert.equal(autoC.baseProb, 100);
+                    assert.equal(autoC.manualBonus, 0);
+                    assert.equal(autoC.storyProb, 100);
+                    const manualC = v12.calcStoryChance({ hasStory: true, lastStoryAt: baseNow - age, storyCount: count, force: true, now: baseNow });
+                    assert.equal(manualC.policy, 'fresh');
+                    assert.equal(manualC.storyProb, 100);
+                }
+                for (const count of [2, 3, 10]) {
+                    const autoF = v12.calcStoryChance({ hasStory: true, lastStoryAt: baseNow - age, storyCount: count, force: false, now: baseNow });
+                    assert.equal(autoF.policy, 'free');
+                    assert.equal(autoF.baseProb, 0);
+                    assert.equal(autoF.storyProb, 0);
+                    const manualF = v12.calcStoryChance({ hasStory: true, lastStoryAt: baseNow - age, storyCount: count, force: true, now: baseNow });
+                    assert.equal(manualF.policy, 'free');
+                    assert.equal(manualF.storyProb, 0);
+                }
+            }
+            const noneC = v12.calcStoryChance({ hasStory: false, now: baseNow });
+            assert.equal(noneC.policy, 'none');
+            assert.equal(noneC.storyProb, 0);
+
+            // 다기기 동기화: storyGenSig + storyGenCount 한 쌍 병합
+            {
+                const b = copy(original);
+                Object.assign(b.accounts.A, { storyGenSig: 'sig1', storyGenCount: 1 });
+                const lSame = copy(b), rSame = copy(b);
+                lSame.accounts.A.storyGenCount = 2;
+                rSame.accounts.A.storyGenCount = 3;
+                assert.equal(merge(b, lSame, rSame).accounts.A.storyGenSig, 'sig1');
+                assert.equal(merge(b, lSame, rSame).accounts.A.storyGenCount, 3);
+                const lNew = copy(b), rOld = copy(b);
+                lNew.accounts.A.storyGenSig = 'sig2';
+                lNew.accounts.A.storyGenCount = 1;
+                rOld.accounts.A.storyGenCount = 2;
+                const mergedDiff = merge(b, lNew, rOld).accounts.A;
+                assert.equal(mergedDiff.storyGenSig, 'sig2');
+                assert.equal(mergedDiff.storyGenCount, 1);
+            }
+
+            // storyMetaOf / planBackgroundStory / buildStoryRefs
+            const iso1 = new Date(baseNow - 2 * H).toISOString();
+            const iso0 = new Date(baseNow - 5 * H).toISOString();
+            const roomLong = v12.storyRoom('A', 'p1', 'room_dyn', [
+                { line: 'User: Earlier morning coffee talk ' + 'a'.repeat(120), user: true, source: [0, iso0] },
+                { line: 'Alex: Earlier reply about weekend plans ' + 'b'.repeat(120), user: false, source: [1, iso0] },
+                { line: 'User: Latest message ' + 'x'.repeat(1800), user: true, source: [2, iso1] },
+                { line: 'Alex: Latest reply ' + 'y'.repeat(1800), user: false, source: [3, iso1] },
+            ]);
+            // room 순서가 바뀌어도 signature 동일, 최신 2개 중 하나라도 바뀌면 signature 변경
+            const roomAlt = v12.storyRoom('A', 'p1', 'room_alt', [
+                { line: 'User: Alt msg', user: true, source: [0, iso0] },
+                { line: 'Alex: Alt reply', user: false, source: [1, iso0] },
+            ]);
+            assert.equal(v12.storyMetaOf([roomLong, roomAlt]).signature, v12.storyMetaOf([roomAlt, roomLong]).signature);
+            const roomLongPrevChanged = v12.storyRoom('A', 'p1', 'room_dyn', [
+                { line: 'User: Earlier morning coffee talk ' + 'a'.repeat(120), user: true, source: [0, iso0] },
+                { line: 'Alex: Earlier reply about weekend plans ' + 'b'.repeat(120), user: false, source: [1, iso0] },
+                { line: 'User: CHANGED Latest message ' + 'x'.repeat(1800), user: true, source: [2, iso1] },
+                { line: 'Alex: Latest reply ' + 'y'.repeat(1800), user: false, source: [3, iso1] },
+            ]);
+            assert.notEqual(v12.storyMetaOf([roomLong]).signature, v12.storyMetaOf([roomLongPrevChanged]).signature);
+            const metaDyn = v12.storyMetaOf([roomLong]);
+            assert(metaDyn.hasPast);
+            assert(metaDyn.lastStoryAt > 0);
+            const tokPlan = await v12.planStoryByTokens([roomLong], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+            assert(tokPlan.totalTokens <= 4000);
+            assert.match(tokPlan.text, /\[Latest\]/);
+            assert.match(tokPlan.text, /\[Recent context\]/);
+            assert.match(tokPlan.text, /Earlier morning coffee talk/);
+            const bgRefs = v12.buildStoryRefs(tokPlan);
+            assert.equal(bgRefs.length, 4);
+            assert.equal(bgRefs[0].kind, 'latest');
+            assert.equal(bgRefs[0].index, 0);
+            assert(bgRefs.every(r => !('preview' in r) || typeof r.preview === 'string'));
+            const bgRefsNoPrev = v12.buildStoryRefs(tokPlan, { includePreview: false });
+            assert.equal(bgRefsNoPrev.length, 4);
+            assert(!('preview' in bgRefsNoPrev[0]));
+            assert.equal(bgRefsNoPrev[0].index, 0);
+            assert.match(bgRefsNoPrev[0].date, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+            // 버그 ② & ④: 다중 채팅방 최신순 정렬 시 최신 방 유지(refs) 및 마지막 메시지 날짜 누락 시 이전 메시지 날짜 사용
+            const roomUndatedLatest = v12.storyRoom('A', 'p1', 'room_a_undated', [
+                { line: 'User: Undated room today msg', user: true, source: [0, new Date(baseNow - 1 * H).toISOString()] },
+                { line: 'Alex: Undated final reply', user: false, source: [1, ''] },
+            ]);
+            const roomOld45d = v12.storyRoom('A', 'p1', 'room_b_old', [
+                { line: 'User: Old 45d msg', user: true, source: [0, new Date(baseNow - 45 * D).toISOString()] },
+                { line: 'Alex: Old 45d reply', user: false, source: [1, new Date(baseNow - 45 * D).toISOString()] },
+            ]);
+            const roomOld60d = v12.storyRoom('A', 'p1', 'room_c_older', [
+                { line: 'User: Old 60d msg', user: true, source: [0, new Date(baseNow - 60 * D).toISOString()] },
+                { line: 'Alex: Old 60d reply', user: false, source: [1, new Date(baseNow - 60 * D).toISOString()] },
+            ]);
+            const metaMulti = v12.storyMetaOf([roomOld45d, roomOld60d, roomUndatedLatest]);
+            assert.equal(metaMulti.lastStoryAt, Date.parse(new Date(baseNow - 1 * H).toISOString()));
+            const multiTok = await v12.planStoryByTokens([roomOld45d, roomOld60d, roomUndatedLatest], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+            const multiRefs = v12.buildStoryRefs(multiTok);
+            assert(multiRefs.some(r => r.speaker === 'Alex' && r.preview?.includes('Undated final reply')), 'newest room must remain in buildStoryRefs');
+
+            // 다중 채팅방 25개에서도 총 토큰 예산 준수 + 최신 방 본문 보존
+            const manyRooms = Array.from({ length: 25 }, (_, i) => ({
+                ...v12.storyRoom('A', 'p1', 'very_long_room_identifier_number_' + i, [
+                    { line: `User: Body content for room ${i} hello world`, user: true, source: [0, new Date(baseNow - (i + 1) * H).toISOString()] },
+                    { line: `Alex: Reply content for room ${i} preserved`, user: false, source: [1, new Date(baseNow - (i + 1) * H).toISOString()] },
+                ]),
+                name: 'VeryLongCharacterName_' + 'X'.repeat(30) + '_' + i,
+            }));
+            const manyTok = await v12.planStoryByTokens(manyRooms, {}, () => 0.5, { mode: 'latest', maxTokens: 1500 });
+            assert(manyTok.totalTokens <= 1500);
+            assert.match(manyTok.text, /Reply content for room 0 preserved/);
+
+            // draft() 통합: 0회차 최신 본편(<inspiration> 제외) → 실패/좋아요만은 카운트 미증가 → 자유글(배경 기억, 카운트 미증가) → 2회차 과거 본편 → 마스터 모드 UI
+            const savedChat = v12.api.chat;
+            const savedMeta = v12.api.chatMetadata;
+            const savedSendDyn = v12.api.ConnectionManagerRequestService.sendRequest;
+            const savedRandDyn = Math.random;
+            const savedMaster = v12.settings().masterMode;
+            const savedLangDyn = v12.settings().lang;
+            const savedTranslateDyn = v12.settings().translate;
+            const accA = v12.get().accounts.A;
+            const savedSig = accA.storyGenSig;
+            const savedCnt = accA.storyGenCount;
+            const savedStoryUse = accA.storyUse;
+            const postsBefore = v12.get().posts.length;
+            try {
+                delete accA.storyGenSig;
+                delete accA.storyGenCount;
+                delete accA.storyUse;
+                v12.settings().translate = false;
+                v12.settings().lang = 'English';
+                v12.api.characterId = 0;
+                v12.api.chatId = 'room_a_p1';
+                v12.api.chatMetadata = { persona: 'p1' };
+                v12.api.chat = [
+                    { is_user: true, name: 'Elizabeth Park', force_avatar: '/thumbnail?type=persona&file=p1', send_date: new Date(Date.now() - 10 * H).toISOString(), mes: 'Past scene alpha about tennis racket.' },
+                    { is_user: false, name: 'Alex Miller', send_date: new Date(Date.now() - 9 * H).toISOString(), mes: 'Past reply alpha kept my old racket.' },
+                    { is_user: true, name: 'Elizabeth Park', force_avatar: '/thumbnail?type=persona&file=p1', send_date: new Date(Date.now() - 2 * H).toISOString(), mes: 'Are you nervous about two o clock? ' + 'z'.repeat(1600) },
+                    { is_user: false, name: 'Alex Miller', send_date: new Date(Date.now() - 1 * H).toISOString(), mes: 'I am not nervous. ' + 'w'.repeat(1600) },
+                ];
+                v12.clearStoryCaches();
+
+                const dynCalls = [];
+                let dynReply = '**Alex Miller** @alexm · 10:00\nCoffee is too hot again.';
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                    dynCalls.push(messages);
+                    return { content: dynReply };
+                };
+
+                // 0회차 수동: 확정 최신 본편, masterMode OFF → preview 미저장, 메타데이터만 유지
+                v12.settings().masterMode = false;
+                Math.random = () => 0.99;
+                const post0 = await v12.draft('A', true);
+                assert.equal(post0.genInfo.mode, 'story_latest');
+                assert.equal(post0.genInfo.storyPolicy, 'fresh');
+                assert.equal(post0.genInfo.trigger, 'manual');
+                assert.equal(post0.genInfo.storyCount, 0);
+                assert.equal(post0.genInfo.baseProb, 100);
+                assert.equal(post0.genInfo.manualBonus, 0);
+                assert.equal(post0.genInfo.storyProb, 100);
+                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_LATEST_RULE));
+                assert(!dynCalls.at(-1)[1].content.includes('<inspiration>'));
+                assert.equal(accA.storyGenCount, 1);
+                assert(post0.genInfo.refs.some(r => r.kind === 'latest' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.date)));
+                assert(post0.genInfo.refs.every(r => !('preview' in r)));
+
+                // 좋아요만 한 경우: 카운트 증가 안 됨
+                dynReply = '[Like: #999 @nobody]';
+                await v12.draft('A', true);
+                assert.equal(accA.storyGenCount, 1);
+
+                // 1회차 자동: 2번째 글도 확정 최신 본편 (난수 무관)
+                dynReply = '**Alex Miller** @alexm · 11:00\nSecond fresh post.';
+                Math.random = () => 0.98;
+                const post1 = await v12.draft('A', false);
+                assert.equal(post1.genInfo.mode, 'story_latest');
+                assert.equal(post1.genInfo.storyPolicy, 'fresh');
+                assert.equal(post1.genInfo.trigger, 'auto');
+                assert.equal(post1.genInfo.storyCount, 1);
+                assert.equal(post1.genInfo.storyProb, 100);
+                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_LATEST_RULE));
+                assert(!dynCalls.at(-1)[1].content.includes('<inspiration>'));
+                assert.equal(accA.storyGenCount, 2);
+
+                // 2회차(3번째 글) 자동 + masterMode ON → AI 자유 판단 (본편 참고), SW_STORY_FREE_RULE, preview 저장
+                v12.settings().masterMode = true;
+                Math.random = () => 0.97;
+                const postFree = await v12.draft('A', false);
+                assert.equal(postFree.genInfo.mode, 'story_free');
+                assert.equal(postFree.genInfo.storyPolicy, 'free');
+                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_FREE_RULE));
+                assert.equal(accA.storyGenCount, 3);
+                assert(postFree.genInfo.refs.some(r => typeof r.preview === 'string' && r.preview.length > 0));
+
+                // 3회차 이상도 AI 자유 판단 유지
+                Math.random = () => 0.1;
+                const postFreeAgain = await v12.draft('A', false);
+                assert.equal(postFreeAgain.genInfo.storyPolicy, 'free');
+                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_FREE_RULE));
+
+                // 마스터 모드 UI: 꺼짐 시 숨김, 켜짐 시 post-more에 노출, gen-info 시트에 정보 표시
+                v12.settings().masterMode = false;
+                v12.setView({ sheet: { t: 'post-more', id: post0.id } });
+                assert.doesNotMatch(v12.sheetHtml(), /글 생성 정보/);
+                v12.settings().masterMode = true;
+                v12.setView({ sheet: { t: 'post-more', id: post0.id } });
+                assert.match(v12.sheetHtml(), /글 생성 정보/);
+                assert.equal(post0.genInfo.refsTotal, 4);
+                assert.equal(post0.genInfo.refsRange, '#1~4');
+                assert(post0.genInfo.timing && Number.isFinite(post0.genInfo.timing.totalMs));
+                v12.setView({ sheet: { t: 'gen-info', id: post0.id } });
+                const infoHtml = v12.sheetHtml();
+                assert.match(infoHtml, /최신 본편 기반/);
+                assert.match(infoHtml, /수동 게시/);
+                assert.match(infoHtml, /본편 선택 방식/);
+                assert.match(infoHtml, /본편 갱신 직후 확정 \(1~2회차\)/);
+                v12.setView({ sheet: { t: 'gen-info', id: postFree.id } });
+                const freeInfoHtml = v12.sheetHtml();
+                assert.match(freeInfoHtml, /자유 판단 \(본편 참고\)/);
+                assert.match(freeInfoHtml, /AI 자유 판단 \(3회차 이후\)/);
+                v12.setView({ sheet: { t: 'gen-info', id: post0.id } });
+                assert.match(infoHtml, /본편 참고 분량/);
+                assert.match(infoHtml, /참고 메시지/);
+                assert.match(infoHtml, /4개/);
+                assert.match(infoHtml, /최신 연속 구간/);
+                assert.doesNotMatch(infoHtml, /과거 대화/);
+                assert.match(infoHtml, /#1~4/);
+                assert.match(infoHtml, /참고한 본편 \(총 4개\)/);
+                assert.match(infoHtml, /생성 소요 시간/);
+                assert.match(infoHtml, /원글 생성/);
+                assert.match(infoHtml, /전체 소요/);
+                post0.genInfo.refsTotal = 20;
+                const infoHtmlPartial = v12.sheetHtml();
+                assert.match(infoHtmlPartial, /참고한 본편 \(총 20개 중 4개 표시\)/);
+                // 구버전 게시글 호환: storyTokens / refsTotal / timing 없이 기존 필드만 있어도 정상 표시
+                const savedTotal = post0.genInfo.refsTotal;
+                const savedTiming = post0.genInfo.timing;
+                const savedTok = post0.genInfo.storyTokens;
+                const savedTokBudget = post0.genInfo.storyTokenBudget;
+                delete post0.genInfo.storyTokens;
+                delete post0.genInfo.storyTokenBudget;
+                delete post0.genInfo.refsTotal;
+                delete post0.genInfo.timing;
+                const infoHtmlLegacy = v12.sheetHtml();
+                assert.match(infoHtmlLegacy, /본편 전달량/);
+                assert.match(infoHtmlLegacy, /본편 참고 범위/);
+                assert.match(infoHtmlLegacy, /참고 기록 4개/);
+                assert.doesNotMatch(infoHtmlLegacy, /생성 소요 시간/);
+                post0.genInfo.storyTokens = savedTok;
+                post0.genInfo.storyTokenBudget = savedTokBudget;
+                post0.genInfo.refsTotal = savedTotal;
+                post0.genInfo.timing = savedTiming;
+                post0.genInfo.refsTotal = 4;
+
+                // 글 삭제 시 같은 본편(storySig)의 storyGenCount 복원, 다른 본편 글 무시, 0 하한선 유지
+                {
+                    assert(postFreeAgain.genInfo.storySig && postFreeAgain.genInfo.storySig === accA.storyGenSig);
+                    const beforeDelCnt = accA.storyGenCount;
+                    const oldSigPost = { id: 'old_sig_post', by: 'A', at: baseNow, text: 'old', genInfo: { storySig: 'different_sig', storyPolicy: 'fresh', storyTokens: 100 } };
+                    v12.get().posts.push(oldSigPost);
+                    v12.removePost(oldSigPost.id);
+                    assert.equal(accA.storyGenCount, beforeDelCnt, 'deleting post from older storySig must not decrement count');
+                    v12.removePost(postFreeAgain.id);
+                    assert.equal(accA.storyGenCount, Math.max(0, beforeDelCnt - 1), 'deleting same-storySig post must decrement count');
+                    const savedCntForZero = accA.storyGenCount;
+                    accA.storyGenCount = 0;
+                    const zeroGuardPost = { id: 'zero_guard_post', by: 'A', at: baseNow, text: 'z', genInfo: { storySig: accA.storyGenSig, storyPolicy: 'fresh', storyTokens: 100 } };
+                    v12.get().posts.push(zeroGuardPost);
+                    v12.removePost(zeroGuardPost.id);
+                    assert.equal(accA.storyGenCount, 0, 'storyGenCount must never drop below 0');
+                    accA.storyGenCount = savedCntForZero;
+                }
+
+                // ── 토큰 기반 본편 참고 시스템 검증 ──
+                {
+                    // (T1) 전역/개별/페르소나 설정 및 구버전 OFF(memoryMsgs:0 / storyMsgs:0) 호환
+                    assert.equal(v12.getStoryTokenLimit({}, {}), v12.STORY_TOKENS_DEFAULT);
+                    assert.equal(v12.getStoryTokenLimit({ storyRef: false, storyTokens: 8000 }, { storyTokens: 4000 }), 0);
+                    assert.equal(v12.getStoryTokenLimit({ storyTokens: 0 }, { storyTokens: 4000 }), 0);
+                    assert.equal(v12.getStoryTokenLimit({ storyTokens: 6000 }, { storyTokens: 4000 }), 6000);
+                    assert.equal(v12.getStoryTokenLimit({ storyMsgs: 0 }, { storyTokens: 4000 }), 0);
+                    assert.equal(v12.getStoryTokenLimit({}, { memoryMsgs: 0 }), 0);
+                    assert.equal(v12.getStoryTokenLimit({}, { storyTokens: 8000, memoryMsgs: 0 }), 8000);
+                    assert.equal(v12.getStoryTokenLimit({ storyTokens: null }, { storyTokens: 2000 }), 2000);
+
+                    // (T2) 모의 토크나이저: 4자=1토큰 + 호출 횟수 카운트
+                    const origTokFn = v12.api.getTokenCountAsync;
+                    const origPU = v12.api.powerUserSettings;
+                    let tokCalls = 0;
+                    v12.api.powerUserSettings = { ...(origPU || {}), tokenizer: 1 };
+                    v12.api.getTokenCountAsync = async (str) => {
+                        tokCalls++;
+                        return Math.max(1, Math.ceil(String(str).length / 4));
+                    };
+                    v12.clearStoryCaches();
+
+                    try {
+                        // (T2-a) 전체 본편이 예산 이내면 전부 전달
+                        const smallRoom = v12.storyRoom('A', 'p1', 'small', Array.from({ length: 6 }, (_, i) => ({
+                            line: `${i % 2 ? 'Alex' : 'Liz'}: M${i} hello world`,
+                            user: i % 2 === 0,
+                            source: [i + 1, new Date(baseNow - (6 - i) * 60_000).toISOString()],
+                        })));
+                        const pAll = await v12.planStoryByTokens([smallRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        assert.equal(pAll.selected.size, 6);
+                        assert.equal(pAll.estimated, false);
+                        assert.equal(pAll.excerptedCount, 0);
+                        assert(pAll.totalTokens <= 4000);
+                        const callsAfterFirst = tokCalls;
+                        // 동일 메시지 재계산 시 캐시 재사용 (API 중복 호출 0)
+                        await v12.planStoryByTokens([smallRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        assert.equal(tokCalls, callsAfterFirst);
+                        // 토크나이저 변경 시 캐시 무효화 후 재계산
+                        v12.api.powerUserSettings = { ...(origPU || {}), tokenizer: 2 };
+                        await v12.planStoryByTokens([smallRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        assert(tokCalls > callsAfterFirst);
+
+                        // (T2-b) mode: 'latest'는 최신부터 연속 확보, 중간 건너뛰기 없음
+                        const longSeqRoom = v12.storyRoom('A', 'p1', 'longseq', Array.from({ length: 12 }, (_, i) => ({
+                            line: `${i % 2 ? 'Alex' : 'Liz'}: MSG_${i} ` + 'a'.repeat(380),
+                            user: i % 2 === 0,
+                            source: [i + 1, new Date(baseNow - (12 - i) * 60_000).toISOString()],
+                        })));
+                        const pLat = await v12.planStoryByTokens([longSeqRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 500 });
+                        const latIdx = longSeqRoom.rows.filter(r => pLat.selected.has(r)).map(r => r.source[0]);
+                        assert(pLat.totalTokens <= 500);
+                        assert.equal(latIdx.at(-1), 12);
+                        for (let k = 1; k < latIdx.length; k++) assert.equal(latIdx[k], latIdx[k - 1] + 1);
+
+                        // (T2-b2) 경계 발췌 채우기: 남은 예산이 250토큰 이상이면 직전 메시지를 통째로 버리지 않고 원문 발췌로 포함
+                        const boundaryRoom = v12.storyRoom('A', 'p1', 'boundary', Array.from({ length: 4 }, (_, i) => ({
+                            line: `Alex: B_${i} ` + 'word '.repeat(275) + `END_${i}`,
+                            user: false,
+                            source: [i + 1, new Date(baseNow - (4 - i) * 60_000).toISOString()],
+                        })));
+                        const pBound = await v12.planStoryByTokens([boundaryRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 1000 });
+                        const boundIdx = boundaryRoom.rows.filter(r => pBound.selected.has(r)).map(r => r.source[0]);
+                        assert(pBound.totalTokens <= 1000);
+                        assert(pBound.excerptedCount >= 1, 'boundary message should be excerpted to use remaining budget');
+                        assert(boundIdx.length >= 3, `expected >= 3 messages including excerpted boundary, got ${boundIdx}`);
+                        assert.equal(boundIdx.at(-1), 4);
+                        for (let k = 1; k < boundIdx.length; k++) assert.equal(boundIdx[k], boundIdx[k - 1] + 1);
+                        // [Latest] 아래에는 마지막 2개 메시지만 들어가고, 그 앞의 연속 메시지는 [Recent context] 아래에 표시된다.
+                        const [beforeLatest, afterLatest] = pBound.text.split('[Latest]\n');
+                        assert(beforeLatest && afterLatest, 'expected both [Recent context] and [Latest] sections');
+                        assert(beforeLatest.includes('[Recent context]'));
+                        const latestLines = afterLatest.trim().split('\n').filter(Boolean);
+                        assert.equal(latestLines.length, 2, `expected exactly 2 pinned messages under [Latest], got ${latestLines.length}`);
+                        assert(afterLatest.includes('B_2') && afterLatest.includes('B_3'));
+
+                        // (T2-c) mode: 'free'는 최신 75% + 과거 단일 연속 구간 최대 25%, storyUse 최소값 우선
+                        const countsFree = {};
+                        // 앞부분 쌍(0,1)을 이미 많이 쓴 것으로 표시 -> 덜 참고한 뒤쪽 과거 쌍 선택 기대
+                        countsFree[longSeqRoom.rows[0].id] = 9;
+                        countsFree[longSeqRoom.rows[1].id] = 9;
+                        const pFreeTok = await v12.planStoryByTokens([longSeqRoom], countsFree, () => 0.5, { mode: 'free', maxTokens: 1000 });
+                        assert(pFreeTok.totalTokens <= 1000);
+                        const earlierIds = longSeqRoom.rows.filter(r => pFreeTok.selected.has(r) && !pFreeTok.current.has(r)).map(r => r.source[0]);
+                        const latestIds = longSeqRoom.rows.filter(r => pFreeTok.selected.has(r) && pFreeTok.current.has(r)).map(r => r.source[0]);
+                        assert(latestIds.length >= 2 && latestIds.at(-1) === 12);
+                        for (let k = 1; k < latestIds.length; k++) assert.equal(latestIds[k], latestIds[k - 1] + 1);
+                        if (earlierIds.length) {
+                            assert(!earlierIds.includes(1));
+                            for (let k = 1; k < earlierIds.length; k++) assert.equal(earlierIds[k], earlierIds[k - 1] + 1);
+                        }
+
+                        // (T2-d) 단일 최신 메시지 초과 시 앞 20% / 뒤 80% 원문 발췌 + 화자 보존 + excerptedCount === 1
+                        const hugeMsg = 'Alex: HEAD_MARK ' + 'First paragraph sentence. '.repeat(40) + 'MIDDLE_SKIP_ZONE '.repeat(120) + 'Final action happens now. '.repeat(40) + ' TAIL_MARK';
+                        const hugeRoom = v12.storyRoom('A', 'p1', 'huge', [{
+                            line: hugeMsg,
+                            user: false,
+                            source: [1, new Date(baseNow).toISOString()],
+                        }]);
+                        const pEx = await v12.planStoryByTokens([hugeRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 300 });
+                        assert.equal(pEx.excerptedCount, 1);
+                        assert(pEx.totalTokens <= 300);
+                        assert(pEx.text.includes('Alex: HEAD_MARK'));
+                        assert(pEx.text.includes('TAIL_MARK'));
+                        assert(/…|\.\.\./.test(pEx.text));
+
+                        // (T2-e) 다중 채팅방: 총 예산 준수 + 각 방 최신 확보 + 방 구분 유지
+                        const multiR1 = v12.storyRoom('A', 'p1', 'roomA', Array.from({ length: 4 }, (_, i) => ({
+                            line: `Alex: ROOM_A_${i} ` + 'x'.repeat(280), user: i % 2 === 0,
+                            source: [i + 1, new Date(baseNow - (4 - i) * 60_000).toISOString()],
+                        })));
+                        const multiR2 = v12.storyRoom('A', 'p1', 'roomB', Array.from({ length: 4 }, (_, i) => ({
+                            line: `Alex: ROOM_B_${i} ` + 'y'.repeat(280), user: i % 2 === 0,
+                            source: [i + 1, new Date(baseNow - (10 - i) * 60_000).toISOString()],
+                        })));
+                        const pMulti = await v12.planStoryByTokens([multiR1, multiR2], {}, () => 0.5, { mode: 'latest', maxTokens: 500 });
+                        assert(pMulti.totalTokens <= 500);
+                        assert(pMulti.text.includes('[Chat: roomA]') && pMulti.text.includes('[Chat: roomB]'));
+                        assert(pMulti.text.includes('ROOM_A_3') && pMulti.text.includes('ROOM_B_3'));
+
+                        // (T2-f) getTokenCountAsync 오류 시 보수적 추정으로 대체 + estimated: true + 마스터 모드 (추정) 표시
+                        v12.clearStoryCaches();
+                        v12.api.getTokenCountAsync = async () => { throw Error('tokenizer offline'); };
+                        const pFallback = await v12.planStoryByTokens([smallRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        assert.equal(pFallback.estimated, true);
+                        assert(pFallback.totalTokens > 0);
+                        const savedEst = post0.genInfo.storyTokensEstimated;
+                        post0.genInfo.storyTokensEstimated = true;
+                        v12.setView({ sheet: { t: 'gen-info', id: post0.id } });
+                        assert.match(v12.sheetHtml(), /\(추정\)/);
+                        post0.genInfo.storyTokensEstimated = savedEst;
+
+                        // (T2-g) 필수 ①: mode:'free'에서 최신 장문(1,700토큰) + 과거 구간이 있어도 최종 <story> 블록이 2,000토큰 이하
+                        v12.clearStoryCaches();
+                        v12.api.getTokenCountAsync = async (str) => Math.max(1, Math.ceil(String(str).length / 4));
+                        const overflowRoom = v12.storyRoom('A', 'p1', 'overflow2000', [
+                            { line: 'June: Past scene ' + 'p'.repeat(1600), user: true, source: [1, new Date(baseNow - 90_000).toISOString()] },
+                            { line: 'Rhodes: Past reply ' + 'q'.repeat(1600), user: false, source: [2, new Date(baseNow - 80_000).toISOString()] },
+                            { line: 'June: Latest long ' + 'x'.repeat(6800), user: true, source: [3, new Date(baseNow - 10_000).toISOString()] },
+                        ]);
+                        const pOverflow = await v12.planStoryByTokens([overflowRoom], {}, () => 0.5, { mode: 'free', maxTokens: 2000 });
+                        const realFinalTok = Math.ceil((`${v12.STORY_BLOCK_PREFIX}\n${pOverflow.text}`).length / 4);
+                        assert(pOverflow.totalTokens <= 2000, `plan totalTokens exceeded 2000: ${pOverflow.totalTokens}`);
+                        assert(realFinalTok <= 2000, `final rendered block exceeded 2000: ${realFinalTok}`);
+
+                        // (T2-h) 필수 ③: 비어 있지 않은 문자열에 0 토큰 반환 시 추정 전환 + 미캐시 + 한도 준수
+                        v12.clearStoryCaches();
+                        let zeroCalls = 0;
+                        v12.api.getTokenCountAsync = async () => { zeroCalls++; return 0; };
+                        const pZero = await v12.planStoryByTokens([overflowRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 1000 });
+                        assert.equal(pZero.estimated, true);
+                        assert(pZero.totalTokens > 0 && pZero.totalTokens <= 1000);
+                        // 0은 캐시되지 않아야 함
+                        const prevZeroCalls = zeroCalls;
+                        v12.api.getTokenCountAsync = async (str) => Math.max(1, Math.ceil(String(str).length / 4));
+                        const pAfterZero = await v12.planStoryByTokens([overflowRoom], {}, () => 0.5, { mode: 'latest', maxTokens: 1000 });
+                        assert.equal(pAfterZero.estimated, false);
+                        assert.equal(zeroCalls, prevZeroCalls);
+
+                        // (T2-i) 중요 ④: 100개 메시지, 4,000토큰 한도에서 getTokenCountAsync 호출 횟수 <= 10회 + AbortSignal 취소
+                        v12.clearStoryCaches();
+                        let calls100 = 0;
+                        v12.api.getTokenCountAsync = async (str) => {
+                            calls100++;
+                            return Math.max(1, Math.ceil(String(str).length / 4));
+                        };
+                        const room100 = v12.storyRoom('A', 'p1', 'r100', Array.from({ length: 100 }, (_, i) => ({
+                            line: `${i % 2 ? 'Alex' : 'Liz'}: M_${i} ` + 'word '.repeat(60),
+                            user: i % 2 === 0,
+                            source: [i + 1, new Date(baseNow - (100 - i) * 60_000).toISOString()],
+                        })));
+                        const p100 = await v12.planStoryByTokens([room100], {}, () => 0.5, { mode: 'free', maxTokens: 4000 });
+                        assert(p100.totalTokens <= 4000);
+                        assert(calls100 <= 10, `expected <= 10 tokenizer calls for 100 msgs, got ${calls100}`);
+                        const ab = new AbortController();
+                        ab.abort();
+                        await assert.rejects(() => v12.planStoryByTokens([room100], {}, () => 0.5, { mode: 'latest', maxTokens: 4000, signal: ab.signal }), /AbortError|취소/);
+
+                        // (T2-j) 최종 상한 엄격 보장: 2자당 1토큰·2.5자당 1토큰 모의 토크나이저에서도 <= maxTokens 및 호출 <= 10회
+                        for (const [cpl, limit] of [[2, 1000], [2, 2000], [2.5, 1000]]) {
+                            v12.clearStoryCaches();
+                            let strictCalls = 0;
+                            const mockStrictCount = (str) => Math.max(1, Math.ceil(String(str).length / cpl));
+                            v12.api.getTokenCountAsync = async (str) => { strictCalls++; return mockStrictCount(str); };
+                            const chObj = { name: 'Alex' };
+                            const formatBlock = (txt) => v12.buildStoryPromptBlock(txt, { isPersona: false, ch: chObj, userName: 'Liz' });
+                            const pStrict = await v12.planStoryByTokens([room100], {}, () => 0.5, { mode: 'free', maxTokens: limit, formatBlock });
+                            const actualBlock = formatBlock(pStrict.text);
+                            const actualTokens = actualBlock ? mockStrictCount(actualBlock) : 0;
+                            assert(pStrict.totalTokens <= limit, `strict totalTokens ${pStrict.totalTokens} > ${limit} (cpl=${cpl})`);
+                            assert(actualTokens <= limit, `strict actualTokens ${actualTokens} > ${limit} (cpl=${cpl})`);
+                            assert.equal(pStrict.totalTokens, actualTokens, `totalTokens must match actual formatted block (cpl=${cpl})`);
+                            assert(strictCalls <= 10, `expected <= 10 tokenizer calls for cpl=${cpl} limit=${limit}, got ${strictCalls}`);
+                        }
+
+                        // (T2-k) 아주 작은 토큰 한도(10): 빈 본편 반환 및 draft()에서 storyInfo.text로 폴백하지 않음 + 횟수 미증가 확인
+                        v12.clearStoryCaches();
+                        v12.api.getTokenCountAsync = async (str) => Math.max(1, Math.ceil(String(str).length / 4));
+                        const pTiny = await v12.planStoryByTokens([room100], {}, () => 0.5, { mode: 'latest', maxTokens: 10 });
+                        assert.equal(pTiny.text, '');
+                        assert.equal(pTiny.totalTokens, 0);
+                        assert.equal(pTiny.selected.size, 0);
+                        const idxSrc = readFileSync(new URL('./index.js', import.meta.url), 'utf8');
+                        assert.match(idxSrc, /const story = plan != null \? plan\.text : storyInfo\.text;/);
+                        assert.match(idxSrc, /if \(hasPostRooms && story && db\.accounts\[key\]\)/);
+
+                        // (T2-l) buildStoryRefs(): 단일 방 최신 연속 10개(#1~10)에서 시간순 정렬(limit 8→#3~10, limit 4→#7~10) + 다중 방은 최신 방 우선
+                        const room10 = v12.storyRoom('A', 'p1', 'r10', Array.from({ length: 10 }, (_, i) => ({
+                            line: `Alex: Seq ${i + 1}`,
+                            user: false,
+                            source: [i + 1, new Date(baseNow - (10 - i) * 60_000).toISOString()],
+                        })));
+                        const p10 = await v12.planStoryByTokens([room10], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        const refs10 = v12.buildStoryRefs(p10, { includePreview: true, limit: 8 });
+                        assert.deepEqual(refs10.map((r) => r.index), [3, 4, 5, 6, 7, 8, 9, 10]);
+                        const refs10Short = v12.buildStoryRefs(p10, { includePreview: true, limit: 4 });
+                        assert.deepEqual(refs10Short.map((r) => r.index), [7, 8, 9, 10]);
+                        const oldR = v12.storyRoom('A', 'p1', 'r_old', Array.from({ length: 5 }, (_, i) => ({
+                            line: `Alex: Old ${i + 1}`,
+                            user: false,
+                            source: [i + 1, new Date(baseNow - 86400_000 - (5 - i) * 60_000).toISOString()],
+                        })));
+                        const newR = v12.storyRoom('A', 'p1', 'r_new', Array.from({ length: 5 }, (_, i) => ({
+                            line: `Alex: New ${i + 1}`,
+                            user: false,
+                            source: [i + 1, new Date(baseNow - (5 - i) * 60_000).toISOString()],
+                        })));
+                        const pMultiRefs = await v12.planStoryByTokens([oldR, newR], {}, () => 0.5, { mode: 'latest', maxTokens: 4000 });
+                        const multiRefsTail = v12.buildStoryRefs(pMultiRefs, { includePreview: true, limit: 4 });
+                        assert.deepEqual(multiRefsTail.map((r) => r.preview), ['New 2', 'New 3', 'New 4', 'New 5']);
+
+                        // (T2-m) pairContext(): 작은 한국어 토큰 예산(80)에서도 상한 준수
+                        const accA = v12.get().accounts.A;
+                        const savedPairStoryTokens = accA.storyTokens;
+                        const nk = v12.noteKey('A', 'persona:p1');
+                        const savedPairNote = v12.pairNotes.get(nk);
+                        try {
+                            accA.storyTokens = 80;
+                            const longKoNote = '아약스와 준은 어제 캠퍼스 축제에서 만나기로 약속했지만 아직도 둘 다 긴장한 상태라 서로 눈치를 보면서 조심스럽게 대화를 나누고 있으며, 아직 연인 사이라고 단정하기는 이르지만 분명히 서로에게 호감이 커지고 있는 미묘한 관계 변화가 진행 중이다. '.repeat(3);
+                            v12.pairNotes.set(nk, { text: longKoNote, at: Date.now() });
+                            const ctxSmall = await v12.pairContext('A', 'persona:p1');
+                            assert(ctxSmall.length > 0 && v12.estimateStoryTokens(ctxSmall) <= 80, `pairContext exceeded 80 tokens: ${v12.estimateStoryTokens(ctxSmall)}`);
+                        } finally {
+                            if (savedPairStoryTokens === undefined) delete accA.storyTokens;
+                            else accA.storyTokens = savedPairStoryTokens;
+                            if (savedPairNote) v12.pairNotes.set(nk, savedPairNote);
+                            else v12.pairNotes.delete(nk);
+                        }
+
+                        // (T2-n) getTokenCountAsync 응답 대기 중 AbortController.abort() 호출 시 즉시 AbortError로 중단
+                        v12.clearStoryCaches();
+                        v12.api.getTokenCountAsync = () => new Promise(() => {});
+                        const midAb = new AbortController();
+                        const midStart = Date.now();
+                        setTimeout(() => midAb.abort(), 15);
+                        await assert.rejects(
+                            () => v12.planStoryByTokens([room100], {}, () => 0.5, { mode: 'latest', maxTokens: 1000, signal: midAb.signal }),
+                            /AbortError|취소/,
+                        );
+                        assert(Date.now() - midStart < 1000, 'mid-wait abort should reject immediately');
+                    } finally {
+                        v12.api.getTokenCountAsync = origTokFn;
+                        v12.api.powerUserSettings = origPU;
+                        v12.clearStoryCaches();
+                    }
+
+                    // (T2-o) 본편 미사용(10토큰) 게시물: 삭제 시 storyGenCount 미차감 + <sw_state> 요청·저장 금지
+                    {
+                        const accAEmpty = v12.get().accounts.A;
+                        const savedST = accAEmpty.storyTokens;
+                        const savedGC = accAEmpty.storyGenCount;
+                        const savedGS = accAEmpty.storyGenSig;
+                        const savedSendEmpty = v12.api.ConnectionManagerRequestService.sendRequest;
+                        const nkEmpty = v12.noteKey('A', 'persona:p1');
+                        const savedNoteEmpty = v12.pairNotes.get(nkEmpty);
+                        const savedPostsLen = v12.get().posts.length;
+                        let emptySysPrompt = '', emptyUsrPrompt = '';
+                        try {
+                            v12.pairNotes.delete(nkEmpty);
+                            accAEmpty.storyTokens = 10;
+                            accAEmpty.storyGenCount = 5;
+                            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                                if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                                if (messages[0].content.includes('Translate posts and replies')) return { content: '1. 빈 본편 글' };
+                                emptySysPrompt = messages[0].content;
+                                emptyUsrPrompt = messages[1].content;
+                                return { content: '**Alex Miller** @alexm · 10:00\nStandalone empty story post.\n<sw_state>hallucinated relationship</sw_state>' };
+                            };
+                            const emptyPost = await v12.draft('A', true);
+                            assert(emptyPost?.id, 'empty-story post should still be created');
+                            assert.doesNotMatch(emptyUsrPrompt, /<story>/, 'must not send <story> block when budget yields empty');
+                            assert.doesNotMatch(emptySysPrompt + '\n' + emptyUsrPrompt, /<sw_state>|Use the latest chat\./, 'must not request <sw_state> when no story was sent');
+                            assert.equal(v12.pairNotes.has(nkEmpty), false, 'must not save hallucinated <sw_state> when no story was sent');
+                            assert.equal(emptyPost.genInfo?.storyApplied, false);
+                            assert.equal(emptyPost.genInfo?.storyPolicy, 'none');
+                            assert.equal(emptyPost.genInfo?.storySig, '');
+                            assert.equal(accAEmpty.storyGenCount, 5);
+                            v12.removePost(emptyPost.id);
+                            assert.equal(accAEmpty.storyGenCount, 5, 'deleting post without storyApplied must not decrement storyGenCount');
+                        } finally {
+                            if (savedST === undefined) delete accAEmpty.storyTokens;
+                            else accAEmpty.storyTokens = savedST;
+                            accAEmpty.storyGenCount = savedGC;
+                            if (savedGS === undefined) delete accAEmpty.storyGenSig;
+                            else accAEmpty.storyGenSig = savedGS;
+                            if (savedNoteEmpty) v12.pairNotes.set(nkEmpty, savedNoteEmpty);
+                            else v12.pairNotes.delete(nkEmpty);
+                            v12.api.ConnectionManagerRequestService.sendRequest = savedSendEmpty;
+                            v12.get().posts.length = Math.min(v12.get().posts.length, savedPostsLen);
+                        }
+                    }
+
+                    // (T2-p) 발췌 후 최종 축소에서 탈락한 메시지는 excerptedCount에 포함되지 않음
+                    {
+                        const origTokP = v12.api.getTokenCountAsync;
+                        try {
+                            v12.clearStoryCaches();
+                            v12.api.getTokenCountAsync = async (str) => Math.max(1, Math.ceil(String(str).length / 1));
+                            const exRows = Array.from({ length: 12 }, (_, i) => ({
+                                line: `Alex: Msg ${i + 1}. ` + 'Very long sentence here. '.repeat(25),
+                                user: i % 2 === 0,
+                                source: [i + 1, new Date(baseNow - (12 - i) * 60_000).toISOString()],
+                            }));
+                            const exRoom = v12.storyRoom('A', 'p1', 'r_ex_cnt', exRows);
+                            const pExCnt = await v12.planStoryByTokens([exRoom], {}, () => 0.5, { mode: 'free', maxTokens: 500 });
+                            assert(pExCnt.excerptedCount <= pExCnt.selected.size, `excerptedCount ${pExCnt.excerptedCount} > selected.size ${pExCnt.selected.size}`);
+                        } finally {
+                            v12.api.getTokenCountAsync = origTokP;
+                            v12.clearStoryCaches();
+                        }
+                    }
+
+                    // (T2-q) makeReplies() 비동기 대기 중 참여 계정이 사라져도 TypeError나 @undefined 없이 안전하게 생략
+                    {
+                        const savedAccB = v12.get().accounts.B;
+                        const savedSendR = v12.api.ConnectionManagerRequestService.sendRequest;
+                        const savedLoadWI = v12.api.loadWorldInfo;
+                        const savedLoreFlag = v12.settings().lore;
+                        const replyPrompts = [];
+                        let droppedOnce = false;
+                        try {
+                            v12.settings().lore = true;
+                            v12.api.loadWorldInfo = async () => {
+                                if (!droppedOnce && v12.get().accounts.B) {
+                                    droppedOnce = true;
+                                    delete v12.get().accounts.B;
+                                }
+                                return { entries: {} };
+                            };
+                            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                                replyPrompts.push(messages[0].content + '\n' + messages[1].content);
+                                return { content: '{"replies":[]}' };
+                            };
+                            const testPost = { id: 'p_vanish_test', by: 'A', text: 'Hello everyone', ko: '', at: Date.now() - 1000, likes: 0 };
+                            v12.get().posts.push(testPost);
+                            if (v12.get().accounts.B) {
+                                v12.get().accounts.B.replyKnown = 100;
+                                v12.get().accounts.B.replyStranger = 100;
+                            }
+                            await v12.makeReplies(testPost);
+                            for (const pr of replyPrompts) {
+                                assert.doesNotMatch(pr, /@undefined/, 'prompt must never contain @undefined');
+                            }
+                            const idxP = v12.get().posts.findIndex((p) => p.id === 'p_vanish_test');
+                            if (idxP >= 0) v12.get().posts.splice(idxP, 1);
+                        } finally {
+                            if (savedAccB) v12.get().accounts.B = savedAccB;
+                            else delete v12.get().accounts.B;
+                            v12.api.ConnectionManagerRequestService.sendRequest = savedSendR;
+                            v12.api.loadWorldInfo = savedLoadWI;
+                            v12.settings().lore = savedLoreFlag;
+                        }
+                    }
+                }
+
+                // ── Switter 토큰 기반 범위·순환 검증 ──
+                const seqRows = Array.from({ length: 9 }, (_, i) => ({
+                    line: `${i % 2 === 0 ? 'June' : 'Rhodes'}: Msg #${544 + i} ` + 'S'.repeat(2500),
+                    user: i % 2 === 0,
+                    source: [544 + i, new Date(baseNow - (9 - i) * 60_000).toISOString()],
+                }));
+                const seqRoom = v12.storyRoom('A', 'p1', 'room_seq', seqRows);
+                const nonContigSel = new Set([seqRoom.rows[0], seqRoom.rows[1], seqRoom.rows[7], seqRoom.rows[8]]);
+                assert.equal(v12.buildStoryRanges({ selected: nonContigSel, rooms: [seqRoom] }), '#544~545, #551~552');
+
+                // (4) 수동 생성은 원글 2~3개/좋아요/답글이 와도 원글 1개만 게시, 원글이 없으면 아무것도 게시 안 함, story_latest(0~1회차)에서 storyUse 미증가
+                const beforeManualCnt = v12.get().posts.length;
+                accA.storyGenCount = 0;
+                const prevGenCount = accA.storyGenCount;
+                const prevStoryUse = structuredClone(accA.storyUse || {});
+                let replyCallsManual = 0;
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    if (messages[1].content.includes('<participants>')) { replyCallsManual++; return { content: '{"replies":[]}' }; }
+                    dynCalls.push(messages);
+                    return { content: '**Alex Miller** @alexm · 10:00\nFirst manual post.\n***\n**Alex Miller** @alexm · 10:01\nSecond duplicate post.\n***\n[Like: #1 @blairc]' };
+                };
+                Math.random = () => 0.1;
+                const manualOne = await v12.draft('A', true);
+                assert.equal(manualOne.text, 'First manual post.');
+                assert.equal(v12.get().posts.length, beforeManualCnt + 1);
+                assert.match(dynCalls.at(-1)[0].content, /Write exactly ONE original post/);
+                assert.doesNotMatch(dynCalls.at(-1)[1].content, /Write exactly ONE original post/);
+                assert.equal(accA.storyGenCount, prevGenCount + 1);
+                assert.deepEqual(accA.storyUse || {}, prevStoryUse, 'story_latest must not inflate storyUse');
+
+                // 원글 없는 응답(좋아요/답글만)은 수동 생성 시 게시하지 않음
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                    return { content: '[Like: #1 @blairc]\n***\n[Reply: #1 @blairc]\nNo post here' };
+                };
+                assert.equal(await v12.draft('A', true), null);
+                assert.equal(v12.get().posts.length, beforeManualCnt + 1);
+
+                // (5) 자동 생성은 복수 활동(원글 + 좋아요)이 그대로 유지됨
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                    return { content: '**Alex Miller** @alexm · 10:05\nAuto post.\n***\n[Like: #1 @blairc]' };
+                };
+                const autoMulti = await v12.draft('A', false);
+                assert.equal(autoMulti.text, 'Auto post.');
+
+                // (6) 우선순위 대기열: 실행 중인 p3 뒤에 대기하는 p3보다 p0(수동)가 먼저 실행되고, 취소된 대기 요청은 실행 안 됨
+                const execOrder = [];
+                let releaseFirst;
+                const firstGate = new Promise((res) => { releaseFirst = res; });
+                const origSendPrio = v12.api.ConnectionManagerRequestService.sendRequest;
+                const origProfile = v12.settings().profile;
+                const origTrProfile = v12.settings().translationProfile;
+                v12.settings().profile = 'p_shared';
+                v12.settings().translationProfile = 'p_tr_indep';
+                const origGetSupported = v12.api.ConnectionManagerRequestService.getSupportedProfiles;
+                v12.api.ConnectionManagerRequestService.getSupportedProfiles = () => [
+                    { id: 'p_shared', name: 'Main' },
+                    { id: 'p_tr_indep', name: 'Trans' },
+                ];
+                v12.api.ConnectionManagerRequestService.sendRequest = async (id, messages) => {
+                    const tag = messages[1].content;
+                    execOrder.push(id + ':' + tag);
+                    if (tag.includes('FIRST_BG')) await firstGate;
+                    return { content: 'OK:' + tag };
+                };
+                const ctrlAbort = new AbortController();
+                const pFirst = v12.llm('sys', 'FIRST_BG', 100, 0.5, { priority: 3 });
+                const pBgQueued = v12.llm('sys', 'BG_QUEUED', 100, 0.5, { priority: 3 });
+                const pAborted = v12.llm('sys', 'ABORTED_QUEUED', 100, 0.5, { priority: 0, signal: ctrlAbort.signal });
+                const pManual = v12.llm('sys', 'MANUAL_PRIO0', 100, 0.5, { priority: 0 });
+                const pTrIndep = v12.llm('sys', 'TR_INDEP', 100, 0.5, { translation: true, priority: 1 });
+                ctrlAbort.abort();
+                // 실행 중인 앞 요청이 끝나기 전에 대기 중인 취소 요청이 즉시 reject 되어야 함
+                await assert.rejects(() => pAborted, /AbortError|취소/);
+                releaseFirst();
+                await Promise.all([pFirst, pBgQueued, pManual, pTrIndep]);
+                const idxManual = execOrder.indexOf('p_shared:MANUAL_PRIO0');
+                const idxBgQueued = execOrder.indexOf('p_shared:BG_QUEUED');
+                assert(idxManual > 0 && idxBgQueued > idxManual, `manual should run before queued bg: ${execOrder}`);
+                assert(!execOrder.some(x => x.includes('ABORTED_QUEUED')), 'aborted queued request must not run');
+                assert(execOrder.includes('p_tr_indep:TR_INDEP'), 'independent translation lane should execute');
+
+                // (6-b) 기아 방지: 백그라운드(p3)가 대기 중일 때 연속 수동 요청 6개가 들어와도 끝까지 밀리지 않고 승격 실행됨
+                const starveOrder = [];
+                let releaseStarve;
+                const starveGate = new Promise((res) => { releaseStarve = res; });
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_id, messages) => {
+                    const tag = messages[1].content;
+                    starveOrder.push(tag);
+                    if (tag.includes('HOLD')) await starveGate;
+                    return { content: 'OK:' + tag };
+                };
+                const psHold = v12.llm('sys', 'HOLD', 100, 0.5, { priority: 3 });
+                const psBg = v12.llm('sys', 'STARVE_BG', 100, 0.5, { priority: 3 });
+                const psManuals = Array.from({ length: 6 }, (_, i) => v12.llm('sys', 'M_' + i, 100, 0.5, { priority: 0 }));
+                releaseStarve();
+                await Promise.all([psHold, psBg, ...psManuals]);
+                const bgPos = starveOrder.indexOf('STARVE_BG');
+                assert(bgPos > 0 && bgPos < starveOrder.length - 1, `background request starved to last: ${starveOrder}`);
+
+                // (6-c) 번역 실패 시에도 timing.trMs / trWaitMs 기록 유지
+                const prevTrOn = v12.settings().translate;
+                v12.settings().translate = true;
+                v12.settings().translationProfile = 'p_tr_indep';
+                v12.api.ConnectionManagerRequestService.sendRequest = async (id, messages) => {
+                    if (id === 'p_tr_indep') throw Error('tr-boom');
+                    if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                    return { content: '**Alex Miller** @alexm · 12:00\nEnglish line to fail translation.' };
+                };
+                const trFailPost = await v12.draft('A', true);
+                assert(trFailPost?.genInfo?.timing?.translated === true);
+                assert(Number.isFinite(trFailPost.genInfo.timing.trMs) && trFailPost.genInfo.timing.trMs >= 0);
+                assert(Number.isFinite(trFailPost.genInfo.timing.trWaitMs) && trFailPost.genInfo.timing.trWaitMs >= 0);
+                v12.settings().translate = prevTrOn;
+
+                // (6-d) 원격 OFF 수신 시 db 반영 전이라도 대기 중인 백그라운드 요청 즉시 정리
+                {
+                    let releaseRemoteOff, markHoldStarted;
+                    const holdStarted = new Promise((res) => { markHoldStarted = res; });
+                    const remoteOffGate = new Promise((res) => { releaseRemoteOff = res; });
+                    const remoteOffSeen = [];
+                    v12.api.ConnectionManagerRequestService.sendRequest = async (_id, messages) => {
+                        const tag = messages[1].content;
+                        remoteOffSeen.push(tag);
+                        if (tag.includes('ROFF_HOLD')) { markHoldStarted(); await remoteOffGate; }
+                        return { content: 'OK:' + tag };
+                    };
+                    const rHold = v12.llm('sys', 'ROFF_HOLD', 100, 0.5, { priority: 3 });
+                    await holdStarted;
+                    const rQueued = v12.llm('sys', 'ROFF_QUEUED', 100, 0.5, { priority: 3 });
+                    const beforeOff = structuredClone(v12.get());
+                    v12.applyServer({ ...structuredClone(beforeOff), offAt: Date.now(), enabled: false });
+                    await assert.rejects(() => rQueued, /꺼져/);
+                    releaseRemoteOff();
+                    await assert.rejects(() => rHold, /꺼져/);
+                    assert(remoteOffSeen.includes('ROFF_HOLD') && !remoteOffSeen.includes('ROFF_QUEUED'), 'queued request must not run after remote OFF');
+                    v12.applyServer({ ...beforeOff, offAt: 0, enabled: true });
+                }
+
+                v12.api.ConnectionManagerRequestService.sendRequest = origSendPrio;
+                v12.api.ConnectionManagerRequestService.getSupportedProfiles = origGetSupported;
+                v12.settings().profile = origProfile;
+                v12.settings().translationProfile = origTrProfile;
+                void replyCallsManual;
+                v12.setView({ sheet: null });
+                assert.equal(v12.MASTER_PASSWORD, '1234567890');
+                assert.doesNotMatch(v12.settingsPage(), /요\.|예요|이에요|돼요/);
+                console.log('PASS: dynamic story probability matrix, background memory, latest/past branching, genInfo and master mode');
+
+                // (7) 번역 프롬프트·따옴표 보존 및 멘션(@캐릭터명) 표시·자동완성 변환 테스트
+                {
+                    assert.match(v12.DEFAULT_TR_PROMPT, /casual 반말 internet Korean/);
+                    assert.match(v12.DEFAULT_TR_PROMPT, /Preserve quoted speech and its quotation marks/);
+                    assert.match(v12.DEFAULT_TR_PROMPT, /Do not wrap the translation in extra quotes/);
+                    assert.match(v12.DEFAULT_TR_PROMPT, /Avoid overly meme-like phrasing/);
+                    assert.doesNotMatch(v12.DEFAULT_TR_PROMPT, /~함\/~임/);
+
+                    const trTodo = [
+                        { text: '"so annoying" yeah but you are still here', ko: '' },
+                        { text: '"maybe" she said', ko: '' },
+                        { text: '“really annoying” yet still here', ko: '' },
+                    ];
+                    v12.readTr([
+                        '1. "아 짜증나" 응 근데 넌 아직 여기 있네',
+                        '2. "아마도"라고 했음',
+                        '3. “진짜 짜증나” 그래놓고 아직 여기 있네',
+                    ].join('\n'), trTodo);
+                    assert.equal(trTodo[0].ko, '"아 짜증나" 응 근데 넌 아직 여기 있네');
+                    assert.equal(trTodo[1].ko, '"아마도"라고 했음');
+                    assert.equal(trTodo[2].ko, '“진짜 짜증나” 그래놓고 아직 여기 있네');
+
+                    const accs = v12.get().accounts;
+                    const savedSirius = accs['Sirius Black.png'];
+                    const savedJune1 = accs['J1.png'];
+                    const savedJune2 = accs['J2.png'];
+                    const savedBass = accs['Bass.png'];
+                    accs['Sirius Black.png'] = { name: 'Sirius Black', handle: 'black_sheep', followedAt: 1, auto: false };
+                    accs['J1.png'] = { name: 'June', handle: 'june_one', followedAt: 1, auto: false };
+                    accs['J2.png'] = { name: 'June', handle: 'june_two', followedAt: 1, auto: false };
+                    accs['Bass.png'] = { name: 'Claude', handle: 'bass_heavy', followedAt: 1, auto: false };
+                    try {
+                        const rendered = v12.renderTextWithMentions('Hey @bass_heavy and @black_sheep. Mail me@example.com or @unknown_user', { glue: true });
+                        assert(rendered.includes('<span class="sw-mention" data-profile="Bass.png" title="@bass_heavy">@Claude</span>'), rendered);
+                        assert(rendered.includes('<span class="sw-mention" data-profile="Sirius Black.png" title="@black_sheep">@Sirius Black</span>'), rendered);
+                        assert(rendered.includes('me@example.com'), rendered);
+                        assert(rendered.includes('@unknown_user'), rendered);
+                        assert(!rendered.includes('data-profile="unknown_user"'), rendered);
+
+                        const postSample = { id: 'm_test', by: 'Bass.png', text: '@black_sheep look at this', ko: '@black_sheep 이거 봐', at: Date.now(), likes: 0 };
+                        const html = v12.postRow(postSample);
+                        assert(html.includes('@bass_heavy'), 'header should keep @handle');
+                        assert(html.includes('data-profile="Sirius Black.png" title="@black_sheep">@Sirius Black</span>'), 'body should display @Name mention');
+                        assert(v12.translationRow(postSample, { showKo: true }).includes('>@Sirius Black</span>'), 'translation should display @Name mention');
+
+                        const foundByName = v12.searchMentionAccounts('cla', '');
+                        const foundByHandle = v12.searchMentionAccounts('bass', '');
+                        assert(foundByName.some(x => x.handle === 'bass_heavy'));
+                        assert(foundByHandle.some(x => x.handle === 'bass_heavy'));
+
+                        const resolved = v12.resolveOutgoingMentions(
+                            '@June and @June and @Sirius Black and @Claude',
+                            [
+                                { token: '@June', handle: 'june_two', key: 'J2.png' },
+                                { token: '@June', handle: 'june_one', key: 'J1.png' },
+                            ],
+                        );
+                        assert.equal(resolved, '@june_two and @june_one and @black_sheep and @bass_heavy');
+                    } finally {
+                        if (savedSirius === undefined) delete accs['Sirius Black.png']; else accs['Sirius Black.png'] = savedSirius;
+                        if (savedJune1 === undefined) delete accs['J1.png']; else accs['J1.png'] = savedJune1;
+                        if (savedJune2 === undefined) delete accs['J2.png']; else accs['J2.png'] = savedJune2;
+                        if (savedBass === undefined) delete accs['Bass.png']; else accs['Bass.png'] = savedBass;
+                    }
+                    console.log('PASS: translation quote preservation, prompt update, mention display and autocomplete resolution');
+                }
+
+                // (8) 자동 인간관계 판정 개선 회귀 테스트 (풀네임 오류·상호 이름 언급·동명이인·세계관·캐시·UI·성능)
+                {
+                    const savedChars8 = v12.api.characters;
+                    const savedAccs8 = structuredClone(v12.get().accounts);
+                    const savedRels8 = structuredClone(v12.get().rels || {});
+                    const savedPower8 = v12.api.powerUserSettings;
+                    const savedSend8 = v12.api.ConnectionManagerRequestService.sendRequest;
+                    try {
+                        v12.api.ConnectionManagerRequestService.sendRequest = async (_id, messages) => {
+                            const sys = messages[0].content;
+                            if (sys.includes('"handle"')) return { content: '{"handle":"dup_david","bio":"dup"}' };
+                            if (sys.includes('"known"')) return { content: '{"known":30,"stranger":5,"perDay":1,"followers":100,"home":"London, UK","tz":"Europe/London","why":"test"}' };
+                            return { content: '{"replies":[]}' };
+                        };
+                        v12.api.powerUserSettings = {
+                            personas: { pShared: 'Shared User' },
+                            persona_descriptions: { pShared: { description: 'User', connections: [{ type: 'character', id: 'AX' }, { type: 'character', id: 'DV' }], lorebook: '' } },
+                        };
+                        v12.api.characters = [
+                            { avatar: 'AX', name: 'Ajax', description: 'David is his best friend and roommate.\nCaleb is on his rugby team.\nAndrew helps sometimes.\nVincent owns the garden.\nAnn came over.', data: { extensions: { world: 'UniWorld' } } },
+                            { avatar: 'DV', name: 'David', description: 'Ajax has been his best friend since childhood.\nCaleb and Vincent are teammates.', data: { extensions: { world: 'UniWorld' } } },
+                            { avatar: 'CB', name: 'Caleb', description: 'Friends with Andrew and Vincent.', data: { extensions: { world: 'UniWorld' } } },
+                            { avatar: 'AL', name: 'Alex', description: 'Alex\nHeight: 180cm\nAge: 21\nWill probably arrive late. It may rain.' },
+                            { avatar: 'AL2', name: 'Alex', description: 'Full Name: Alex Mercer\nHeight: 182cm' },
+                            { avatar: 'AN', name: 'Anna', description: 'Anna likes tea.' },
+                            { avatar: 'DVS', name: 'Davidson', description: 'Totally different surname.' },
+                            { avatar: 'WL', name: 'Will', description: 'Quiet guy.' },
+                            { avatar: 'MY', name: 'May', description: 'Painter.' },
+                            { avatar: 'OS', name: 'Oscar', description: 'Saw Ajax once in town.' },
+                            { avatar: 'SR', name: 'Soren', description: 'Soren only knows Miller from rumors.', data: { extensions: { world: 'UniWorld' } } },
+                            { avatar: 'ML', name: 'Liam Miller', description: 'Baker.' },
+                            { avatar: 'KR1', name: '김도윤', description: '박서연은 오랜 친구이자 동료다.' },
+                            { avatar: 'KR2', name: '박서연', description: '김도윤과 같은 팀에서 일한다.' },
+                            { avatar: 'ST1', name: 'StrangerA', description: 'Lives alone.', data: { extensions: { world: 'SharedOnly' } } },
+                            { avatar: 'ST2', name: 'StrangerB', description: 'Also lives alone.', data: { extensions: { world: 'SharedOnly' } } },
+                            { avatar: 'DV2', name: 'David Black', description: 'Ajax is someone he heard of.' },
+                            { avatar: 'SH', name: 'ShallowChar', shallow: true, description: '' },
+                            { avatar: 'RF', name: 'RefChar', description: 'ShallowChar is my roommate.' },
+                        ];
+                        v12.api.unshallowCharacter = async (idx) => {
+                            v12.api.characters[idx].shallow = false;
+                            v12.api.characters[idx].description = 'RefChar is my best friend.';
+                        };
+                        v12.get().accounts = {
+                            AX: { name: 'Ajax', handle: 'king.ajax', replyKnown: 75, replyStranger: 5, auto: true },
+                            DV: { name: 'David', handle: 'david99', replyKnown: 65, replyStranger: 5, auto: true },
+                            CB: { name: 'Caleb', handle: 'caleb_r', replyKnown: 50, replyStranger: 5, auto: true },
+                            AL: { name: 'Alex', handle: 'alex_1', auto: true },
+                            AN: { name: 'Anna', handle: 'anna_t', auto: true },
+                            DVS: { name: 'Davidson', handle: 'davidson_x', auto: true },
+                            WL: { name: 'Will', handle: 'will_q', auto: true },
+                            MY: { name: 'May', handle: 'may_p', auto: true },
+                            OS: { name: 'Oscar', handle: 'oscar_o', auto: true },
+                            SR: { name: 'Soren', handle: 'soren_s', auto: true },
+                            ML: { name: 'Liam Miller', handle: 'liam_m', auto: true },
+                            KR1: { name: '김도윤', handle: 'doyoon', auto: true },
+                            KR2: { name: '박서연', handle: 'seoyeon', auto: true },
+                            ST1: { name: 'StrangerA', handle: 'str_a', auto: true },
+                            ST2: { name: 'StrangerB', handle: 'str_b', auto: true },
+                            SH: { name: 'ShallowChar', handle: 'sh_c', auto: true },
+                            RF: { name: 'RefChar', handle: 'rf_c', auto: true },
+                        };
+                        v12.get().rels = {};
+                        v12.clearRelationCaches();
+
+                        // 1) Alex\nHeight: 180cm 오추출 방지 및 명시적 Full Name 추출
+                        assert.equal(v12.fullNameOf(v12.api.characters.find(c => c.avatar === 'AL')), '');
+                        assert.equal(v12.fullNameOf(v12.api.characters.find(c => c.avatar === 'AL2')), 'Alex Mercer');
+
+                        // 2) 상호 이름 언급 (Ajax ↔ David) 자동 지인 + relLine 근거 포함
+                        assert.equal(v12.hasMutualNameReference('AX', 'DV'), true);
+                        const axDv = v12.autoRelationInfo('AX', 'DV');
+                        assert.equal(axDv.known, true);
+                        assert.equal(axDv.reason, 'mutual_name');
+                        assert.match(v12.relLine('AX', 'DV'), /David is his best friend and roommate/);
+                        assert.match(v12.relsPage('AX'), /서로의 카드에서 확인/);
+
+                        // 3) 한쪽 이름만 언급(Oscar → Ajax) / 성씨만 일치(Soren → Liam Miller) 오인 방지
+                        assert.equal(v12.autoRelationInfo('OS', 'AX').known, false);
+                        assert.equal(v12.autoRelationInfo('OS', 'AX').reason, 'name_only');
+                        assert.equal(v12.autoRelationInfo('SR', 'ML').known, false);
+
+                        // 4) David vs Davidson, Ann vs Anna, 일반 영단어(Will, May) 오인 방지
+                        assert.equal(v12.nameEvidence('AX', 'DVS').matched, false);
+                        assert.equal(v12.nameEvidence('AX', 'AN').matched, false);
+                        assert.equal(v12.nameEvidence('AL', 'WL').matched, false);
+                        assert.equal(v12.nameEvidence('AL', 'MY').matched, false);
+
+                        // 5) 한국어 3글자 풀네임 일치 인식 (기존 CJK 풀네임 우선 규칙 보존)
+                        assert.equal(v12.autoRelationInfo('KR1', 'KR2').known, true);
+                        assert.equal(v12.autoRelationInfo('KR1', 'KR2').reason, 'full_name');
+
+                        // 6) 공통 로어북만으로는 지인 판정 금지
+                        assert.equal(v12.autoRelationInfo('ST1', 'ST2').known, false);
+
+                        // 7) 같은 페르소나에 연결된 두 캐릭터를 무조건 연결하지 않음
+                        assert.equal(v12.isLinkedPair('AX', 'DV'), false);
+                        // AX→CB는 명시적 관계(rugby team) + 공통 로어북(UniWorld) 근거로 자동 인식
+                        assert.equal(v12.autoRelationInfo('AX', 'CB').known, true);
+                        assert.equal(v12.autoRelationInfo('AX', 'CB').reason, 'relationship');
+
+                        // 8) replyChance에 자동 지인 vs 비지인 확률 적용
+                        assert.equal(v12.replyChance('AX', 'DV'), 75);
+                        assert.equal(v12.replyChance('AX', 'ST1'), 5);
+
+                        // 9) 수동 관계(stranger/방향별/초기화) 우선순위
+                        v12.setRelDir('AX', 'DV', 'stranger');
+                        assert.equal(v12.knows('AX', 'DV'), false);
+                        assert.equal(v12.relLine('AX', 'DV'), 'stranger');
+                        assert.equal(v12.autoRelationInfo('DV', 'AX').reason, 'relationship'); // DV 자기 카드 근거만 사용 (역방향 stranger와 독립)
+                        v12.resetRels('AX');
+                        assert.equal(v12.knows('AX', 'DV'), true);
+                        assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'mutual_name');
+
+                        // 10) peopleBlock 우선순위: 본편에 등장하는 인물 우선
+                        const pBlock = v12.peopleBlock('AX', 'David walked into the kitchen.');
+                        assert(pBlock.includes('@david99 (David)'));
+                        assert(pBlock.includes('David is his best friend and roommate.'));
+
+                        // 11) 팔로우로 동명이인(David Black) 추가 시 자동 판정 보류 → 언팔로우 시 복원
+                        await v12.follow('DV2');
+                        assert.equal(v12.hasNameCollision('DV').first, true);
+                        assert.equal(v12.autoRelationInfo('AX', 'DV').known, false);
+                        assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'ambiguous');
+                        assert.match(v12.relsPage('AX'), /동명이인 구분 필요/);
+                        v12.unfollow('DV2');
+                        assert.equal(v12.autoRelationInfo('AX', 'DV').known, true);
+
+                        // 12) shallow 상태에서는 결과를 확정 캐시하지 않고, full() 로딩 후 상호 언급으로 재판정
+                        assert.equal(v12.autoRelationInfo('SH', 'RF').reason, 'relationship');
+                        await v12.full('SH');
+                        assert.equal(v12.autoRelationInfo('SH', 'RF').known, true);
+                        assert.equal(v12.autoRelationInfo('SH', 'RF').reason, 'mutual_name');
+
+                        // 13) 다수 계정 반복 판정 성능 확인 (캐시 활용)
+                        const tPerf = Date.now();
+                        for (let i = 0; i < 50; i++) {
+                            v12.autoRelationInfo('AX', 'DV');
+                            v12.autoRelationInfo('AX', 'CB');
+                            v12.autoRelationInfo('KR1', 'KR2');
+                        }
+                        assert(Date.now() - tPerf < 200, 'cached relation lookups should stay fast');
+
+                        // 14) [재현 수정 1] 명시적 관계 설명(David is my roommate.) 단독 인정
+                        const savedAxDesc = v12.api.characters.find(c => c.avatar === 'AX').description;
+                        const savedAxWorld = v12.api.characters.find(c => c.avatar === 'AX').data;
+                        const savedDvDesc = v12.api.characters.find(c => c.avatar === 'DV').description;
+                        const savedDvWorld = v12.api.characters.find(c => c.avatar === 'DV').data;
+                        try {
+                            v12.api.characters.find(c => c.avatar === 'AX').description = 'David is my roommate.';
+                            v12.api.characters.find(c => c.avatar === 'AX').data = {};
+                            v12.api.characters.find(c => c.avatar === 'DV').description = 'Loves espresso.';
+                            v12.api.characters.find(c => c.avatar === 'DV').data = {};
+                            v12.clearRelationCaches();
+                            const soloRel = v12.autoRelationInfo('AX', 'DV');
+                            assert.equal(soloRel.known, true);
+                            assert.equal(soloRel.reason, 'relationship');
+
+                            // 15) [재현 수정 2] 같은 줄 다른 문장의 관계 키워드 오탐 방지 (David won the race. My friend is Luke.)
+                            v12.api.characters.find(c => c.avatar === 'AX').description = 'David won the race. My friend is Luke.';
+                            v12.api.characters.find(c => c.avatar === 'AX').data = { extensions: { world: 'UniWorld' } };
+                            v12.api.characters.find(c => c.avatar === 'DV').data = { extensions: { world: 'UniWorld' } };
+                            v12.clearRelationCaches();
+                            assert.equal(v12.nameEvidence('AX', 'DV').relationMatched, false);
+                            assert.equal(v12.autoRelationInfo('AX', 'DV').known, false);
+                            assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'name_only');
+
+                            // 16) 명시적 모르는 사이 문장은 자동 지인 판정 제외
+                            v12.api.characters.find(c => c.avatar === 'AX').description = 'Never met David. No idea who he is.';
+                            v12.clearRelationCaches();
+                            assert.equal(v12.nameEvidence('AX', 'DV').matched, false);
+                            assert.equal(v12.autoRelationInfo('AX', 'DV').known, false);
+                        } finally {
+                            v12.api.characters.find(c => c.avatar === 'AX').description = savedAxDesc;
+                            v12.api.characters.find(c => c.avatar === 'AX').data = savedAxWorld;
+                            v12.api.characters.find(c => c.avatar === 'DV').description = savedDvDesc;
+                            v12.api.characters.find(c => c.avatar === 'DV').data = savedDvWorld;
+                            v12.clearRelationCaches();
+                        }
+
+                        // 17) [재현 수정 3] 풀네임 동명이인 양방향 판정 대칭성 (David Wilson 2장 + Ajax)
+                        v12.api.characters.push(
+                            { avatar: 'DW1', name: 'David Wilson', description: 'Knows Ajax personally.' },
+                            { avatar: 'DW2', name: 'David Wilson', description: 'Also knows Ajax personally.' },
+                        );
+                        v12.get().accounts.DW1 = { name: 'David Wilson', handle: 'dw1', auto: true };
+                        v12.get().accounts.DW2 = { name: 'David Wilson', handle: 'dw2', auto: true };
+                        const savedAx2 = v12.api.characters.find(c => c.avatar === 'AX').description;
+                        v12.api.characters.find(c => c.avatar === 'AX').description = 'Met David Wilson at the cafe.';
+                        v12.clearRelationCaches();
+                        assert.equal(v12.autoRelationInfo('AX', 'DW1').reason, 'ambiguous');
+                        assert.equal(v12.autoRelationInfo('DW1', 'AX').reason, 'ambiguous');
+                        assert.equal(v12.autoRelationInfo('AX', 'DW1').known, false);
+                        assert.equal(v12.autoRelationInfo('DW1', 'AX').known, false);
+                        v12.api.characters.find(c => c.avatar === 'AX').description = savedAx2;
+                        v12.api.characters = v12.api.characters.filter(c => c.avatar !== 'DW1' && c.avatar !== 'DW2');
+                        delete v12.get().accounts.DW1;
+                        delete v12.get().accounts.DW2;
+                        v12.clearRelationCaches();
+
+                        // 18) [재현 수정 4] 한국어 이름 경계 처리 (김민수진과 함께 ≠ 김민수)
+                        v12.api.characters.push(
+                            { avatar: 'KM1', name: '김민수', description: '학생이다.' },
+                            { avatar: 'KM2', name: '김민수진', description: '김민수진과 함께 도서관에 갔다.' },
+                            { avatar: 'KM3', name: '이서준', description: '김민수와 함께 점심을 먹었다.' },
+                        );
+                        v12.get().accounts.KM1 = { name: '김민수', handle: 'minsu', auto: true };
+                        v12.get().accounts.KM2 = { name: '김민수진', handle: 'minsujin', auto: true };
+                        v12.get().accounts.KM3 = { name: '이서준', handle: 'seojun', auto: true };
+                        v12.clearRelationCaches();
+                        assert.equal(v12.nameEvidence('KM2', 'KM1').fullMatched, false);
+                        assert.equal(v12.nameEvidence('KM2', 'KM1').matched, false);
+                        assert.equal(v12.nameEvidence('KM3', 'KM1').fullMatched, true);
+                        v12.api.characters = v12.api.characters.filter(c => !['KM1', 'KM2', 'KM3'].includes(c.avatar));
+                        delete v12.get().accounts.KM1;
+                        delete v12.get().accounts.KM2;
+                        delete v12.get().accounts.KM3;
+                        v12.clearRelationCaches();
+
+                        // 19) [재현 수정 5] 본편 캐시와 관계 캐시 분리 확인
+                        const idxBefore = v12.getRelationIndex();
+                        v12.clearStoryCaches();
+                        assert.equal(v12.getRelationIndex(), idxBefore);
+
+                        // 20) [재현 수정 6·7·8] 멘션 이중 변환 방지 + 삭제·재선택 위치 관리 + 마침표 멘션 통일
+                        const savedM1 = v12.get().accounts.MC1, savedM2 = v12.get().accounts.MC2;
+                        const savedM3 = v12.get().accounts.MD1, savedM4 = v12.get().accounts.MD2;
+                        v12.api.characters.push(
+                            { avatar: 'MC1', name: 'Claude', description: 'Music student.' },
+                            { avatar: 'MC2', name: 'David', description: 'Runner.' },
+                        );
+                        v12.get().accounts.MC1 = { name: 'Claude', handle: 'david', auto: true, autoReply: true, replyKnown: 0, replyStranger: 0 };
+                        v12.get().accounts.MC2 = { name: 'David', handle: 'd99', auto: true, autoReply: true, replyKnown: 0, replyStranger: 0 };
+                        v12.get().accounts.MD1 = { name: 'Jun', handle: 'jun_one', auto: true };
+                        v12.get().accounts.MD2 = { name: 'Jun', handle: 'jun_two', auto: true };
+                        try {
+                            // Claude(@david) 선택 후 변환해도 David(@d99)로 재변환되지 않음
+                            assert.equal(
+                                v12.resolveOutgoingMentions('@Claude hi', [{ start: 0, end: 7, token: '@Claude', handle: 'david', key: 'MC1' }]),
+                                '@david hi',
+                            );
+                            // 직접 @david 입력해도 @d99로 바뀌지 않음
+                            assert.equal(v12.resolveOutgoingMentions('@david hi', []), '@david hi');
+                            // 동명이인 첫 번째 선택 → 삭제 → 두 번째 선택 시 이전 선택 기록 제거
+                            const initialPicks = [{ start: 0, end: 4, token: '@Jun', handle: 'jun_one', key: 'MD1' }];
+                            const afterDelete = v12.adjustPicksForEdit(initialPicks, '@Jun hi', 'hi');
+                            assert.equal(afterDelete.length, 0);
+                            const secondPick = [...afterDelete, { start: 3, end: 7, token: '@Jun', handle: 'jun_two', key: 'MD2' }];
+                            assert.equal(v12.resolveOutgoingMentions('hi @Jun ok', secondPick), 'hi @jun_two ok');
+                            // @david. (마침표 포함) 멘션 표시·추출·자동답글 대상 선정 일치
+                            assert.deepEqual(v12.extractMentionHandles('hey @david.'), ['david']);
+                            assert.equal(v12.mentionsHandle('hey @david.', 'david'), true);
+                            assert(v12.renderTextWithMentions('hey @david.').includes('data-profile="MC1"'));
+                            const picked = v12.pickRepliers({ id: 'p_dot', by: 'AX', text: 'hey @david.', at: Date.now() });
+                            assert(picked.keys.includes('MC1'));
+                        } finally {
+                            v12.api.characters = v12.api.characters.filter(c => c.avatar !== 'MC1' && c.avatar !== 'MC2');
+                            if (savedM1 === undefined) delete v12.get().accounts.MC1; else v12.get().accounts.MC1 = savedM1;
+                            if (savedM2 === undefined) delete v12.get().accounts.MC2; else v12.get().accounts.MC2 = savedM2;
+                            if (savedM3 === undefined) delete v12.get().accounts.MD1; else v12.get().accounts.MD1 = savedM3;
+                            if (savedM4 === undefined) delete v12.get().accounts.MD2; else v12.get().accounts.MD2 = savedM4;
+                        }
+
+                        // 21) 대량 계정(60명) 인덱싱 성능 확인
+                        const bulkChars = Array.from({ length: 60 }, (_, i) => ({ avatar: `BK_${i}`, name: `Char${i} Stone${i}`, description: i === 0 ? 'Char1 Stone1 is a friend.' : 'Normal day.' }));
+                        const bulkAccs = Object.fromEntries(bulkChars.map((c, i) => [c.avatar, { name: c.name, handle: `bk${i}`, auto: true }]));
+                        const preBulkChars = v12.api.characters, preBulkAccs = v12.get().accounts;
+                        try {
+                            v12.api.characters = bulkChars;
+                            v12.get().accounts = bulkAccs;
+                            v12.clearRelationCaches();
+                            const tBulk = Date.now();
+                            for (let i = 1; i < 60; i++) v12.autoRelationInfo('BK_0', `BK_${i}`);
+                            assert(Date.now() - tBulk < 250, `60-account scan too slow: ${Date.now() - tBulk}ms`);
+                        } finally {
+                            v12.api.characters = preBulkChars;
+                            v12.get().accounts = preBulkAccs;
+                            v12.clearRelationCaches();
+                        }
+                        console.log('PASS: auto relation detection, fullName fix, mutual/ambiguous/CJK/lore/cache/UI/perf + mention double-convert/span/dot fixes');
+
+                        // 22) 추가 예외 상황 7건 + 알림/이미지용 formatMentionsPlain 검증
+                        {
+                            const savedAxC = v12.api.characters.find(c => c.avatar === 'AX').description;
+                            const savedAxW = v12.api.characters.find(c => c.avatar === 'AX').data;
+                            const savedDvW = v12.api.characters.find(c => c.avatar === 'DV').data;
+                            const savedDvC = v12.api.characters.find(c => c.avatar === 'DV').description;
+                            const savedAlD = v12.api.characters.find(c => c.avatar === 'AL').description;
+                            const savedM1 = v12.get().accounts.MC1, savedM2 = v12.get().accounts.MC2;
+                            const savedD1 = v12.get().accounts.DD1, savedD2 = v12.get().accounts.DD2;
+                            try {
+                                // (a) 같은 문장 다른 절의 관계 키워드 오인식 방지
+                                v12.api.characters.find(c => c.avatar === 'AX').description = 'David won the race, but my friend Luke came second.';
+                                v12.api.characters.find(c => c.avatar === 'AX').data = { extensions: { world: 'UniWorld' } };
+                                v12.api.characters.find(c => c.avatar === 'DV').data = { extensions: { world: 'UniWorld' } };
+                                v12.api.characters.find(c => c.avatar === 'DV').description = 'Loves espresso.';
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').known, false);
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'name_only');
+
+                                // (b) 관계 섹션 외부의 "David: 183 cm" 오인식 방지
+                                v12.api.characters.find(c => c.avatar === 'AX').description = 'David: 183 cm';
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').known, false);
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'name_only');
+
+                                // (c) 일반 영어 단어 "May I visit my friends?" 오인식 방지
+                                v12.api.characters.find(c => c.avatar === 'AX').description = 'May I visit my friends?';
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'MY').known, false);
+
+                                // (d) 부정 표현 과도 제외 수정 ("I don't know why my roommate David left.")
+                                v12.api.characters.find(c => c.avatar === 'AX').description = "I don't know why my roommate David left.";
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').known, true);
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'relationship');
+
+                                // (e) "Name: Alex Height: 180" → Alex Heigh 잘림 오류 방지
+                                v12.api.characters.find(c => c.avatar === 'AL').description = 'Name: Alex Height: 180';
+                                v12.clearRelationCaches();
+                                assert.equal(v12.fullNameOf(v12.api.characters.find(c => c.avatar === 'AL')), '');
+
+                                // (f) 동명이인 @David @David 중 앞사람 삭제 시 뒷사람(@dav2) 유지
+                                v12.api.characters.push(
+                                    { avatar: 'DD1', name: 'David', description: 'One' },
+                                    { avatar: 'DD2', name: 'David', description: 'Two' },
+                                );
+                                v12.get().accounts.DD1 = { name: 'David', handle: 'dav1', auto: true };
+                                v12.get().accounts.DD2 = { name: 'David', handle: 'dav2', auto: true };
+                                const twoPicks = [
+                                    { start: 0, end: 6, token: '@David', handle: 'dav1', key: 'DD1' },
+                                    { start: 7, end: 13, token: '@David', handle: 'dav2', key: 'DD2' },
+                                ];
+                                const afterFirstDel = v12.adjustPicksForEdit(twoPicks, '@David @David', '@David', { start: 0, end: 7 });
+                                assert.equal(afterFirstDel.length, 1);
+                                assert.equal(afterFirstDel[0].handle, 'dav2');
+                                assert.equal(v12.resolveOutgoingMentions('@David', afterFirstDel), '@dav2');
+
+                                // (g) 선택한 멘션 뒤 글자 추가 시(@David → @Davidson) 선택 기록 제거 & 오변환 방지
+                                const afterSuffix = v12.adjustPicksForEdit(
+                                    [{ start: 0, end: 6, token: '@David', handle: 'dav1', key: 'DD1' }],
+                                    '@David',
+                                    '@Davidson',
+                                    { start: 6, end: 6 },
+                                );
+                                assert.equal(afterSuffix.length, 0);
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@Davidson', [{ start: 0, end: 6, token: '@David', handle: 'dav1', key: 'DD1' }]),
+                                    '@davidson_x',
+                                );
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@Davidxyz', [{ start: 0, end: 6, token: '@David', handle: 'dav1', key: 'DD1' }]),
+                                    '@Davidxyz',
+                                );
+
+                                // (h) getRelationIndex() O(1) 캐시 적중 확인
+                                const idx1 = v12.getRelationIndex();
+                                const idx2 = v12.getRelationIndex();
+                                assert.equal(idx1, idx2);
+
+                                // (i) formatMentionsPlain (이미지 저장·알림 배너용)
+                                v12.api.characters.push({ avatar: 'MC1', name: 'Claude', description: 'Music.' });
+                                v12.get().accounts.MC1 = { name: 'Claude', handle: 'david', auto: true };
+                                assert.equal(v12.formatMentionsPlain('hey @david.'), 'hey @Claude.');
+
+                                // (j) 한국어 조사·이모지 멘션 경계 유지 + 마침표 확장(@David.jr) 해제
+                                v12.api.characters.push(
+                                    { avatar: 'MC2', name: 'David', description: 'Runner.' },
+                                    { avatar: 'MK1', name: '김민수', description: 'Student.' },
+                                );
+                                v12.get().accounts.MC2 = { name: 'David', handle: 'd99', auto: true };
+                                v12.get().accounts.MK1 = { name: '김민수', handle: 'minsu', auto: true };
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@David이랑', [{ start: 0, end: 6, token: '@David', handle: 'd99', key: 'MC2' }]),
+                                    '@d99이랑',
+                                );
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@David😊', [{ start: 0, end: 6, token: '@David', handle: 'd99', key: 'MC2' }]),
+                                    '@d99😊',
+                                );
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@David!', [{ start: 0, end: 6, token: '@David', handle: 'd99', key: 'MC2' }]),
+                                    '@d99!',
+                                );
+                                assert.equal(
+                                    v12.resolveOutgoingMentions('@김민수랑', [{ start: 0, end: 4, token: '@김민수', handle: 'minsu', key: 'MK1' }]),
+                                    '@minsu랑',
+                                );
+                                assert.equal(v12.resolveOutgoingMentions('@김민수랑', []), '@minsu랑');
+                                assert.equal(
+                                    v12.adjustPicksForEdit([{ start: 0, end: 6, token: '@David', handle: 'd99', key: 'MC2' }], '@David', '@David.jr', { start: 6, end: 6 }).length,
+                                    0,
+                                );
+                                // 한글 이름 뒤 아이디 연장(@김민수123, @김민수.jr) 차단 + 복합 조사(@김민수한테도) 허용
+                                const minsuPick = [{ start: 0, end: 4, token: '@김민수', handle: 'minsu', key: 'MK1' }];
+                                assert.equal(v12.adjustPicksForEdit(minsuPick, '@김민수', '@김민수123', { start: 4, end: 4 }).length, 0);
+                                assert.equal(v12.resolveOutgoingMentions('@김민수123', minsuPick), '@김민수123');
+                                assert.equal(v12.adjustPicksForEdit(minsuPick, '@김민수', '@김민수.jr', { start: 4, end: 4 }).length, 0);
+                                assert.equal(v12.resolveOutgoingMentions('@김민수.jr', minsuPick), '@김민수.jr');
+                                assert.equal(v12.resolveOutgoingMentions('@김민수한테도', minsuPick), '@minsu한테도');
+                                // 한글 IME 조합 중 동명이인 선택 기록 보존 (@김민수 → ㄹ → 라 → 랑)
+                                v12.api.characters.push({ avatar: 'MK2', name: '김민수', description: 'Two.' });
+                                v12.get().accounts.MK2 = { name: '김민수', handle: 'minsu2', auto: true };
+                                const vView = v12.getView();
+                                vView.mentionPicks['sw-new'] = [{ start: 0, end: 4, token: '@김민수', handle: 'minsu2', key: 'MK2' }];
+                                vView.mentionPrev['new'] = '@김민수';
+                                const fakeTa = { id: 'sw-new', value: '@김민수' };
+                                for (const step of ['@김민수ㄹ', '@김민수라']) {
+                                    fakeTa.value = step;
+                                    v12.syncMentionPicks(fakeTa, 'new', true);
+                                    assert.equal(vView.mentionPicks['sw-new'].length, 1, `should keep pick during IME: ${step}`);
+                                }
+                                fakeTa.value = '@김민수랑';
+                                v12.syncMentionPicks(fakeTa, 'new', false);
+                                assert.equal(vView.mentionPicks['sw-new'].length, 1);
+                                assert.equal(v12.resolveOutgoingMentions('@김민수랑', vView.mentionPicks['sw-new']), '@minsu2랑');
+                                v12.api.characters = v12.api.characters.filter(c => c.avatar !== 'MK2');
+                                delete v12.get().accounts.MK2;
+                                vView.mentionPicks['sw-new'] = [];
+                                delete vView.mentionPrev['new'];
+
+                                // (k) 대상 지정 명시적 부정문 차단 (don't know David Wilson / 김민수를 알지 못한다)
+                                v12.api.characters.push({ avatar: 'DW3', name: 'David Wilson', description: 'Stranger.' });
+                                v12.get().accounts.DW3 = { name: 'David Wilson', handle: 'dw3', auto: true };
+                                for (const neg of ["I don't know David Wilson.", "Ajax doesn't know David Wilson."]) {
+                                    v12.api.characters.find(c => c.avatar === 'AX').description = neg;
+                                    v12.clearRelationCaches();
+                                    assert.equal(v12.autoRelationInfo('AX', 'DW3').known, false, neg);
+                                }
+                                v12.api.characters.find(c => c.avatar === 'AX').description = '김민수를 알지 못한다.';
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'MK1').known, false);
+                                // DW3/MC2/DD1/DD2 제거 후 정상 관계 문장은 여전히 인정 (동명이인 없는 상태)
+                                v12.api.characters = v12.api.characters.filter(c => !['DW3', 'MC2', 'DD1', 'DD2'].includes(c.avatar));
+                                delete v12.get().accounts.DW3;
+                                if (savedM2 === undefined) delete v12.get().accounts.MC2; else v12.get().accounts.MC2 = savedM2;
+                                if (savedD1 === undefined) delete v12.get().accounts.DD1; else v12.get().accounts.DD1 = savedD1;
+                                if (savedD2 === undefined) delete v12.get().accounts.DD2; else v12.get().accounts.DD2 = savedD2;
+                                v12.api.characters.find(c => c.avatar === 'AX').description = "I don't know why my roommate David left.";
+                                v12.clearRelationCaches();
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').known, true);
+                                assert.equal(v12.autoRelationInfo('AX', 'DV').reason, 'relationship');
+                            } finally {
+                                v12.api.characters = v12.api.characters.filter(c => !['DD1', 'DD2', 'MC1', 'MC2', 'MK1', 'DW3'].includes(c.avatar));
+                                v12.api.characters.find(c => c.avatar === 'AX').description = savedAxC;
+                                v12.api.characters.find(c => c.avatar === 'AX').data = savedAxW;
+                                v12.api.characters.find(c => c.avatar === 'DV').data = savedDvW;
+                                v12.api.characters.find(c => c.avatar === 'DV').description = savedDvC;
+                                v12.api.characters.find(c => c.avatar === 'AL').description = savedAlD;
+                                if (savedM1 === undefined) delete v12.get().accounts.MC1; else v12.get().accounts.MC1 = savedM1;
+                                if (savedM2 === undefined) delete v12.get().accounts.MC2; else v12.get().accounts.MC2 = savedM2;
+                                delete v12.get().accounts.MK1;
+                                delete v12.get().accounts.DW3;
+                                if (savedD1 === undefined) delete v12.get().accounts.DD1; else v12.get().accounts.DD1 = savedD1;
+                                if (savedD2 === undefined) delete v12.get().accounts.DD2; else v12.get().accounts.DD2 = savedD2;
+                                v12.clearRelationCaches();
+                            }
+                            console.log('PASS: edge cases (clause split, colon rule, May I, negation, Alex Height, dup delete, @Davidson, O(1) index, plain mentions)');
+                        }
+                    } finally {
+                        v12.api.characters = savedChars8;
+                        v12.get().accounts = savedAccs8;
+                        v12.get().rels = savedRels8;
+                        v12.api.powerUserSettings = savedPower8;
+                        v12.api.ConnectionManagerRequestService.sendRequest = savedSend8;
+                        delete v12.api.unshallowCharacter;
+                        v12.clearRelationCaches();
+                    }
+                }
+            } finally {
+                await new Promise(r => setTimeout(r, 20));
+                v12.get().posts.length = postsBefore;
+                v12.api.chat = savedChat;
+                v12.api.chatMetadata = savedMeta;
+                v12.api.ConnectionManagerRequestService.sendRequest = savedSendDyn;
+                Math.random = savedRandDyn;
+                v12.settings().masterMode = savedMaster;
+                v12.settings().lang = savedLangDyn;
+                v12.settings().translate = savedTranslateDyn;
+                if (savedSig === undefined) delete accA.storyGenSig; else accA.storyGenSig = savedSig;
+                if (savedCnt === undefined) delete accA.storyGenCount; else accA.storyGenCount = savedCnt;
+                if (savedStoryUse === undefined) delete accA.storyUse; else accA.storyUse = savedStoryUse;
+                v12.clearStoryCaches();
+            }
+        }
 
         // 10-d) makeReplies() 및 directReply(): 아는 사이/연결 페르소나엔 최신 본편 상태 전달, stranger엔 차단
         v12.setRelDir('A', 'persona:p1', 'lover');
@@ -1606,8 +3108,9 @@ try {
         v12.get().posts.push(pBreakup);
         await v12.makeReplies(pBreakup);
         assert(calls10.length >= 1);
-        assert.match(calls10[0][0].content, /own era, world, culture, knowledge and values/);
+        assert.match(calls10[0][0].content, /Keep each character's era, world, and values intact/);
         assert.match(calls10[0][0].content, /Use private relationship context only for the named pair/);
+        assert(calls10[0][0].content.includes(v12.SW_TIME_RULE));
         assert.match(calls10[0][1].content, /\[Private relationship with @/);
         assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
 
@@ -1631,7 +3134,7 @@ try {
         );
         await v12.directReply('persona:p1', pCharPost.id, 'Are you okay?');
         assert.equal(calls10.length, 1);
-        assert.match(calls10[0][0].content, /own era, world, culture, knowledge and values/);
+        assert.match(calls10[0][0].content, /Keep each character's era, world, and values intact/);
         assert.match(calls10[0][0].content, /Use <story> only for current relationship boundaries/);
         assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
 
@@ -1689,26 +3192,48 @@ try {
             if (mode === 'quote') return {content:'[Repost: #1]\n인용만'};
             return { content:'원글 '+prompts.length+'\n<sw_state>PAIR_PRIVATE_NOTE</sw_state>' };
         };
-        for (let i=0; i<4; i++) {
-            const made = await v12.draft('A', true);
-            publicPosts.push(made);
-            assert.equal(made.text,'원글 '+(i+1));
-            const story = prompts.at(-1).split('<story>\n')[1].split('\n</story>')[0].split('\n').slice(1).join('\n');
-            const ids = [...story.matchAll(/ROW_(\d+)/g)].map(m=>Number(m[1]));
-            assert(ids.includes(8));
-            assert(story.length<=16000);
-            for (const n of [1,3,5]) assert.equal(ids.includes(n),ids.includes(n+1));
-            ids.forEach(n=>seen.add(n));
-            if (sample) console.log('sample',i+1,ids.map(n=>n+1),story.length);
+        const savedRandRot = Math.random;
+        const savedGenCountRot = account.storyGenCount;
+        const savedGenSigRot = account.storyGenSig;
+        const savedStoryUseRot = account.storyUse;
+        const savedStoryTokRot = account.storyTokens;
+        account.storyTokens = 8500;
+        delete account.storyGenCount;
+        delete account.storyGenSig;
+        delete account.storyUse;
+        try {
+            for (let i=0; i<5; i++) {
+                // 0~1회차는 story_latest(확정), 2~4회차는 story_free(자유 판단 + 과거 단일 연속 구간 순환)
+                Math.random = () => 0.9;
+                const made = await v12.draft('A', true);
+                publicPosts.push(made);
+                assert.equal(made.text,'원글 '+(i+1));
+                const story = prompts.at(-1).split('<story>\n')[1].split('\n</story>')[0].split('\n').slice(1).join('\n');
+                const ids = [...story.matchAll(/ROW_(\d+)/g)].map(m=>Number(m[1]));
+                assert(ids.includes(8));
+                if (i >= 2) {
+                    assert(prompts.at(-1).includes(v12.SW_STORY_FREE_RULE));
+                    for (const n of [1,3,5]) assert.equal(ids.includes(n),ids.includes(n+1));
+                } else {
+                    assert(prompts.at(-1).includes(v12.SW_STORY_LATEST_RULE));
+                    assert(ids.includes(7) && ids.includes(8));
+                    for (let k = 1; k < ids.length; k++) assert(ids[k] > ids[k - 1]);
+                }
+                ids.forEach(n=>seen.add(n));
+                if (sample) console.log('sample',i+1,ids.map(n=>n+1),story.length);
+            }
+        } finally {
+            Math.random = savedRandRot;
+            if (savedStoryTokRot === undefined) delete account.storyTokens; else account.storyTokens = savedStoryTokRot;
         }
-        assert.equal(prompts.length,4);
+        assert.equal(prompts.length,5);
         for (const msg of prompts) {
-            assert.equal(msg.split('Maintain each character').length, 2);
+            assert.equal(msg.split("Keep each character's era").length, 2);
             assert.equal(msg.split('</story>').length, 2);
             assert.doesNotMatch(msg, /no notes or explanations|PAIR_PRIVATE_NOTE/);
         }
         for (const msg of prompts.slice(1)) assert.doesNotMatch(msg, /<sw_state>/);
-        assert.equal(seen.size,9);
+        assert(seen.size >= 5, `expected rotation to cover >= 5 rows, got ${seen.size}`);
         assert.match(prompts[0],/<sw_state>/);
         assert.doesNotMatch(JSON.stringify(publicPosts),/PAIR_PRIVATE_NOTE|sw_state/);
         assert.equal(await v12.pairContext('A','persona:p1'),'PAIR_PRIVATE_NOTE');
@@ -1736,7 +3261,7 @@ try {
         const counts = { ...account.storyUse };
         assert(Object.keys(counts).length > 0);
         mode='quote';
-        const quote = await v12.draft('A', true);
+        const quote = await v12.draft('A', false);
         assert(quote?.repostOf);
         assert.deepEqual(account.storyUse,counts);
         mode='error';
@@ -1748,14 +3273,8 @@ try {
         assert.deepEqual(v12.splitPostNote('공개\n<sw_state>미완성'), {text:'공개\n',note:''});
         const room = (lines, id='room') => v12.storyRoom('A','p1',id,lines.map((line,i)=>({source:i,line,user:i===0})));
         const short = room(['a','b','c','d']);
-        const tiny = v12.planPostStory([short]);
+        const tiny = await v12.planStoryByTokens([short], {}, () => 0.5, { mode: 'latest', maxTokens: 1000 });
         assert.equal(tiny.selected.size,4);
-        const huge = room(['short','x'.repeat(22000)+'MIDDLE'+'y'.repeat(22000),'latest'.repeat(1100)]);
-        const bounded = v12.planPostStory([huge]);
-        assert(bounded.text.length<=16000 && bounded.text.includes('MIDDLE') && bounded.text.includes('short'));
-        const cleanup = v12.planPostStory([room(['short','<style>'+'a'.repeat(20000)+'</style>original','latest'])]);
-        assert.match(cleanup.text,/original/);
-        assert.doesNotMatch(cleanup.text,/<style>/);
         const holder = {storyUse:{old:5}};
         v12.rememberPostStory(holder,tiny);
         assert(!('old' in holder.storyUse));
@@ -1970,9 +3489,583 @@ try {
         assert.equal(photos.stripExtTags('ok <sw_state>close</sw_state>'), 'ok <sw_state>close</sw_state>');
         assert.equal(photos.stripExtTags('ok <story>x</story>'), 'ok <story>x</story>');
         assert.equal(photos.cleanStoryMessage('안녕 <div>대사</div> <ext-state> kept </ext-state>'), '안녕 <div>대사</div> <ext-state> kept </ext-state>');
+        // 현재 연결(generateRaw) 프롬프트 보호막: 외부 확장 주입 차단, dryRun/본편(첫 턴 포함) 보존, mainBusy 자동 대기 및 취소
+        {
+            const listeners = {};
+            const es = {
+                makeFirst(ev, fn) { (listeners[ev] ||= []).unshift(fn); },
+                makeLast(ev, fn) { (listeners[ev] ||= []).push(fn); },
+                removeListener(ev, fn) { listeners[ev] = (listeners[ev] || []).filter(x => x !== fn); },
+                async emit(ev, data) { for (const fn of [...(listeners[ev] || [])]) await fn(data); },
+            };
+            const evName = 'CHAT_COMPLETION_PROMPT_READY';
+            const extInject = (data) => { data.chat.push({ role: 'system', content: 'EXT_INJECTED_MEMORY' }); };
+            listeners[evName] = [extInject];
+            let captured = null;
+            let untouchedDry = null;
+            let untouchedMain = null;
+            let untouchedFirstTurn = null;
+            let calls = 0;
+            const swPrompt = 'UNIQUE_SWITTER_USER_PAYLOAD_12345';
+            const fakeCtx = {
+                eventSource: es,
+                eventTypes: { CHAT_COMPLETION_PROMPT_READY: evName, GENERATE_AFTER_COMBINE_PROMPTS: 'GENERATE_AFTER_COMBINE_PROMPTS' },
+                async generateRaw(params) {
+                    calls++;
+                    const dry = { chat: [{ role: 'user', content: 'dry' }], dryRun: true };
+                    await es.emit(evName, dry);
+                    untouchedDry = dry.chat;
+                    const firstTurn = { chat: [{ role: 'system', content: 'MAIN_SYS' }, { role: 'user', content: 'brand new chat message' }], dryRun: false };
+                    await es.emit(evName, firstTurn);
+                    untouchedFirstTurn = firstTurn.chat;
+                    const main = { chat: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }], dryRun: false };
+                    await es.emit(evName, main);
+                    untouchedMain = main.chat;
+                    const sw = { chat: [{ role: 'system', content: params.systemPrompt }, { role: 'user', content: params.prompt }], dryRun: false };
+                    await es.emit(evName, sw);
+                    captured = sw.chat;
+                    return 'ok';
+                },
+            };
+            assert.equal(await photos.generateRawIsolated(fakeCtx, { systemPrompt: 'SYS', prompt: swPrompt, responseLength: 500 }), 'ok');
+            assert.deepEqual(captured, [{ role: 'system', content: 'SYS' }, { role: 'user', content: swPrompt }]);
+            assert.equal(untouchedDry.length, 2); // dryRun은 건드리지 않음
+            assert.equal(untouchedFirstTurn.length, 3); // 본문이 다른 새 채팅 첫 턴도 건드리지 않음
+            assert.equal(untouchedMain.length, 3); // 본편 채팅(assistant 포함)은 건드리지 않음
+            assert.deepEqual(listeners[evName], [extInject]); // 종료 후 Switter 리스너만 깨끗이 해제
+
+            const short = { systemPrompt: 'Translate to Korean', prompt: '1. hi' };
+            await photos.generateRawIsolated(fakeCtx, short);
+            assert.equal(untouchedFirstTurn.length, 3);
+            assert.equal(captured.length, 2);
+            const textName = fakeCtx.eventTypes.GENERATE_AFTER_COMBINE_PROMPTS;
+            const injectText = data => { data.prompt += ' EXT'; };
+            listeners[textName] = [injectText];
+            await photos.generateRawIsolated({ ...fakeCtx, async generateRaw(params) {
+                const other = { prompt: 'Main chat\nUser: 1. hi' };
+                await es.emit(textName, other);
+                assert.equal(other.prompt, 'Main chat\nUser: 1. hi EXT');
+                const original = params.systemPrompt + '\nUser: ' + params.prompt;
+                const own = { prompt: original };
+                await es.emit(textName, own);
+                assert.equal(own.prompt, original);
+            } }, short);
+            assert.deepEqual(listeners[textName], [injectText]);
+
+            // mainBusy === true 일 때 자동 대기 후 종료 시 실행
+            const callsBefore = calls;
+            let triggerTimeout;
+            photos.api.onMainTimeout = callback => { triggerTimeout = callback; };
+            photos.api.generating = true;
+            photos.setMainBusy(true);
+            let done = false;
+            const waiting = photos.generateRawIsolated(fakeCtx, { systemPrompt: 'SYS', prompt: swPrompt, responseLength: 500 }).then(r => { done = true; return r; });
+            triggerTimeout(); // 120초 경과 후에도 본편 생성 중
+            await Promise.resolve();
+            assert.equal(calls, callsBefore);
+            photos.setMainBusy(false);
+            photos.setMainBusy(true); // 대기 해제 직후 새 본편 시작
+            await Promise.resolve();
+            delete photos.api.onMainTimeout;
+            assert.equal(done, false);
+            assert.equal(calls, callsBefore);
+            photos.setMainBusy(false);
+            assert.equal(await waiting, 'ok');
+            assert.equal(calls, callsBefore + 1);
+
+            // 대기 중 abort 시 즉시 AbortError로 취소되고 generateRaw 호출 안 함
+            photos.setMainBusy(true);
+            const ctrl = new AbortController();
+            const aborted = photos.generateRawIsolated(fakeCtx, { systemPrompt: 'SYS', prompt: swPrompt, responseLength: 500 }, ctrl.signal);
+            ctrl.abort();
+            await assert.rejects(aborted, { name: 'AbortError' });
+            assert.equal(calls, callsBefore + 1);
+            photos.setMainBusy(false);
+
+            // 종료 이벤트 누락 시 실제 생성 중이면 대기하고 유휴 상태에서만 복구한다.
+            photos.api.onMainTimeout = callback => { triggerTimeout = callback; };
+            photos.setMainBusy(true);
+            const missed = photos.generateRawIsolated(fakeCtx, short);
+            triggerTimeout();
+            await Promise.resolve();
+            assert.equal(calls, callsBefore + 1);
+            photos.api.generating = false;
+            photos.api.testDocument.body = { dataset: { generating: 'true' } };
+            triggerTimeout();
+            await Promise.resolve();
+            assert.equal(calls, callsBefore + 1);
+            delete photos.api.testDocument.body;
+            triggerTimeout();
+            assert.equal(await missed, 'ok');
+            assert.equal(calls, callsBefore + 2);
+            let expire;
+            photos.api.onWaitLimit = callback => { expire = callback; };
+            photos.api.generating = true;
+            photos.setMainBusy(true);
+            const stalled = photos.generateRawIsolated(fakeCtx, short);
+            expire();
+            await assert.rejects(stalled, /대기 시간이 초과/);
+            photos.setMainBusy(false);
+            assert.equal(calls, callsBefore + 2);
+            delete photos.api.onMainTimeout;
+            delete photos.api.onWaitLimit;
+            delete photos.api.generating;
+            console.log('PASS: missed generation end, busy recovery and bounded wait');
+        }
+        // 자동 소개 수정(auto-only + 12시간 쿨타임 + autoBio 토글) & 소개글 한글 번역(bioKo) 검증
+        {
+            const a = v12.get().accounts.A;
+            const savedBioState = { bio: a.bio, bioKo: a.bioKo, bioUpdatedAt: a.bioUpdatedAt, autoBio: a.autoBio, autoReply: a.autoReply, autoLike: a.autoLike, autoRepost: a.autoRepost };
+            const savedTranslate = v12.settings().translate;
+            const savedShowKo = v12.settings().showKo;
+            const savedLang = v12.settings().lang;
+            const savedSend = v12.api.ConnectionManagerRequestService.sendRequest;
+            const savedRand = Math.random;
+            try {
+                v12.settings().translate = true;
+                v12.settings().showKo = true;
+                v12.settings().lang = 'English';
+                Object.assign(a, {
+                    bio: 'old eng bio',
+                    bioKo: '',
+                    bioUpdatedAt: Date.now() - 13 * 3600_000,
+                    autoBio: true,
+                    autoReply: false,
+                    autoLike: false,
+                    autoRepost: false,
+                });
+                Math.random = () => 0.1; // rolled(30) 통과
+                const seen = [];
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    const sys = messages[0].content;
+                    const usr = messages[1].content;
+                    if (usr.includes('<participants>')) return { content: '{"replies":[]}' };
+                    seen.push({ sys, usr });
+                    if (sys.includes('Translate posts and replies')) {
+                        return { content: '1. 안녕하세요 오늘 글\n2. 새로운 영어 소개' };
+                    }
+                    return { content: '**Alex Miller** @alexm · 10:00\nHello post today\n[Action: Updated bio | "new eng bio"]' };
+                };
+                // 1) 자동 생성(force=false) + 쿨타임 경과 + autoBio=true → 같은 번역 호출에서 bioKo까지 갱신
+                const beforeTs = Date.now();
+                await v12.draft('A', false);
+                assert.match(seen[0].sys, /Updated bio/);
+                assert.doesNotMatch(seen[0].usr, /Updated bio/);
+                assert.equal(seen.length, 2); // 글 생성 1회 + 번역(글+소개글 통합) 1회
+                assert.match(seen[1].usr, /2\. new eng bio/);
+                assert.equal(a.bio, 'new eng bio');
+                assert.equal(a.bioKo, '새로운 영어 소개');
+                assert(a.bioUpdatedAt >= beforeTs);
+
+                // 생성·번역 도중 수정한 소개와 번역문은 보존하고 게시글만 반영한다.
+                for (const stage of ['generation', 'translation', 'disabled']) {
+                    Object.assign(a, { bio: 'before', bioKo: '이전', autoBio: true, bioUpdatedAt: 1 });
+                    let edited = false;
+                    v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                        if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                        const translating = messages[0].content.includes('Translate posts and replies');
+                        if (translating === (stage === 'translation')) {
+                            edited = true;
+                            if (stage === 'disabled') a.autoBio = false;
+                            else Object.assign(a, { bio: 'manual', bioKo: '직접 수정', bioUpdatedAt: 2 });
+                        }
+                        if (translating) return { content: '1. 게시글\n2. 자동 소개' };
+                        assert.match(messages[0].content, /Updated bio/);
+                        return { content: '**Alex Miller** @alexm · 10:00\nPost ' + stage + '\n[Action: Updated bio | "auto bio"]' };
+                    };
+                    const post = await v12.draft('A', false);
+                    assert(edited);
+                    assert.equal(post.text, 'Post ' + stage);
+                    assert.equal(a.bio, stage === 'disabled' ? 'before' : 'manual');
+                    assert.equal(a.bioKo, stage === 'disabled' ? '이전' : '직접 수정');
+                    assert.equal(a.bioUpdatedAt, stage === 'disabled' ? 1 : 2);
+                }
+
+                const oldLang = a.lang;
+                for (const stage of ['lang-generation', 'lang-translation', 'empty', 'spaces']) {
+                    Object.assign(a, { lang: 'English', bio: 'before', bioKo: '이전', autoBio: true, bioUpdatedAt: 1 });
+                    v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                        if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                        if (messages[0].content.includes('Translate posts and replies')) {
+                            if (stage === 'lang-translation') a.lang = 'Korean';
+                            return { content: '1. 게시글\n2. 자동 소개' };
+                        }
+                        if (stage === 'lang-generation') a.lang = 'Korean';
+                        const value = stage === 'empty' ? '""' : stage === 'spaces' ? '“   ”' : '"stale"';
+                        return { content: '**Alex Miller** @alexm · 10:00\nPost ' + stage + '\n[Action: Updated bio | ' + value + ']' };
+                    };
+                    assert.equal((await v12.draft('A', false)).text, 'Post ' + stage);
+                    if (stage.startsWith('lang-')) assert.equal(a.lang, 'Korean');
+                    assert.deepEqual([a.bio, a.bioKo, a.bioUpdatedAt], ['before', '이전', 1]);
+                }
+                a.lang = oldLang;
+                console.log('PASS: language changes during generation and translation, blank bio actions');
+
+                // 2) 수동 생성(force=true) / 12시간 쿨타임 이내 / autoBio=false → 프롬프트 제외 및 반환 액션 무시
+                const checkBlocked = async (label, force, patch) => {
+                    Object.assign(a, { bio: 'keep bio', bioKo: '유지 소개', bioUpdatedAt: Date.now() - 13 * 3600_000, autoBio: true, ...patch });
+                    const reqs = [];
+                    v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                        const sys = messages[0].content;
+                        const usr = messages[1].content;
+                        if (usr.includes('<participants>')) return { content: '{"replies":[]}' };
+                        reqs.push({ sys, usr });
+                        if (sys.includes('Translate posts and replies')) return { content: '1. 번역됨' };
+                        return { content: '**Alex Miller** @alexm · 10:00\nBlocked check post\n[Action: Updated bio | "should ignore"]' };
+                    };
+                    await v12.draft('A', force);
+                    assert.doesNotMatch(reqs[0].sys, /Updated bio/, `${label}: system prompt should omit Updated bio`);
+                    assert.doesNotMatch(reqs[0].usr, /Updated bio/, `${label}: user prompt should omit Updated bio`);
+                    assert.equal(a.bio, 'keep bio', `${label}: bio must not change`);
+                    assert.equal(a.bioKo, '유지 소개', `${label}: bioKo must not change`);
+                };
+                await checkBlocked('manual force', true, {});
+                await checkBlocked('cooldown active', false, { bioUpdatedAt: Date.now() - 3600_000 });
+                await checkBlocked('autoBio off', false, { autoBio: false });
+
+                // 소개글 재생성은 기존 소개를 전송하지 않고 확인한 결과만 적용한다.
+                const regenerate = () => v12.onClick({ target: { closest: () => ({ dataset: { act: 'regenerate-bio', key: 'A' } }) } });
+                assert.match(v12.editSheet('A'), /data-act="regenerate-bio" data-key="A"/);
+                const before = structuredClone(a);
+                const prompts = [], previews = [];
+                let acceptBio = false, duringRequest = () => {};
+                v12.api.confirmBio = msg => { previews.push(msg); return acceptBio; };
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                    if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
+                    prompts.push(messages);
+                    if (messages[0].content.includes('Translate posts and replies')) return { content: '1. 새 소개글' };
+                    duringRequest();
+                    return { content: '{"bio":"Fresh profile"}' };
+                };
+                const pending = regenerate();
+                assert.match(v12.editSheet('A'), /data-act="regenerate-bio"[^>]*disabled/);
+                await regenerate();
+                await pending;
+                assert.equal(prompts.length, 1);
+                assert.match(prompts[0][0].content, /English/);
+                assert.match(prompts[0][1].content, /Alex Miller/);
+                assert.doesNotMatch(JSON.stringify(prompts), /keep bio|유지 소개/);
+                assert.match(previews[0], /Fresh profile/);
+                assert.deepEqual(a, before);
+                acceptBio = true;
+                await regenerate();
+                assert.equal(prompts.length, 3);
+                assert(a.bioUpdatedAt > before.bioUpdatedAt);
+                assert.deepEqual(a, { ...before, bio: 'Fresh profile', bioSource: 'confirmed', bioKo: '새 소개글', bioUpdatedAt: a.bioUpdatedAt });
+                duringRequest = () => { a.bio = 'Edited while waiting'; };
+                await regenerate();
+                assert.equal(a.bio, 'Edited while waiting');
+                assert.equal(previews.length, 2);
+                assert(!v12.getView().busy.has('regenerate-bio:A'));
+                delete v12.api.confirmBio;
+                console.log('PASS: bio regeneration, preview, cancellation, duplicate clicks, translation and concurrent edits');
+
+                // 3) 프로필 화면에서 showKo에 따라 bioKo 표시/숨김 및 설정 화면 말투 유지
+                a.bio = 'new eng bio';
+                a.bioKo = '새로운 영어 소개';
+                v12.settings().showKo = true;
+                assert(v12.profilePage('A').includes('sw-bio-ko'));
+                assert(v12.profilePage('A').includes('새로운 영어 소개'));
+                v12.settings().showKo = false;
+                assert(!v12.profilePage('A').includes('sw-bio-ko'));
+                assert(!v12.profilePage('A').includes('새로운 영어 소개'));
+                assert.doesNotMatch(v12.settingsPage(), /요\.|예요|이에요|돼요/);
+            } finally {
+                Object.assign(a, savedBioState);
+                if (savedBioState.bioKo === undefined) delete a.bioKo;
+                if (savedBioState.bioUpdatedAt === undefined) delete a.bioUpdatedAt;
+                v12.settings().translate = savedTranslate;
+                v12.settings().showKo = savedShowKo;
+                v12.settings().lang = savedLang;
+                v12.api.ConnectionManagerRequestService.sendRequest = savedSend;
+                Math.random = savedRand;
+            }
+        }
         console.log('PASS: broken photo 404 cleanup, post-more image-only delete, share menu cleanup and UI polish');
+
+        // 다중 행 대괄호 제목([SECTION:\n...\n]) 분류 및 voiceOf 경계 회귀 테스트
+        {
+            const sampleCard = [
+                '[WORLD:',
+                '* Floating archipelago',
+                '* Mentions {{user}} once in passing]',
+                '',
+                '[PERSONALITY:',
+                '* Sharp-tongued and fiercely loyal',
+                '* Hides worry behind sarcasm]',
+                '',
+                '[SPEECH:',
+                '* Dry, clipped sentences]',
+                '[WORLD:',
+                '* City tower skyline]',
+                '',
+                '[BEHAVIOR AROUND {{user}}:',
+                '* Softens tone privately]',
+                '',
+                '[성격]',
+                '솔직하지 못한 편',
+                '',
+                'Dialogue: "Wait: are you sure?"',
+            ].join('\r\n');
+            const twoCol = v12.splitCard({ description: sampleCard }, true);
+            assert.match(twoCol.persona, /Sharp-tongued and fiercely loyal/);
+            assert.match(twoCol.persona, /Hides worry behind sarcasm/);
+            assert.match(twoCol.persona, /솔직하지 못한 편/);
+            assert.doesNotMatch(twoCol.persona, /Floating archipelago/);
+            assert.doesNotMatch(twoCol.persona, /City tower skyline/);
+            assert.match(twoCol.background, /Floating archipelago/);
+            assert.match(twoCol.background, /Softens tone privately/);
+            assert.match(twoCol.background, /City tower skyline/);
+            assert.equal(v12.lineType('Dialogue: "Wait: are you sure?"'), null);
+            assert.equal(v12.lineType('[메모: 같은 줄에 붙은 메모는 제목 아님]'), null);
+            const vTxt = v12.voiceOf({ name: 'Test', description: sampleCard }, 'User');
+            assert.match(vTxt, /Dry, clipped sentences/);
+            assert.doesNotMatch(vTxt, /City tower skyline/);
+            console.log('PASS: multi-line bracket headers, CRLF, Korean header, colon dialogue, and voiceOf boundary');
+        }
+
+        // #17~#20 기본 번역 지침 및 화자·확인된 성별 최소 전달·[공지] 보존·재번역 회귀 테스트
+        {
+            assert.match(v12.DEFAULT_TR_PROMPT, /Do not translate bro, man, dude, buddy, pal/);
+            assert.match(v12.DEFAULT_TR_PROMPT, /Use neutral kinship terms when gender or relative age is unclear\./);
+            assert.match(v12.DEFAULT_TR_PROMPT, /Do not invent an addressee\./);
+            assert.match(v12.DEFAULT_TR_PROMPT, /Preserve the original cultural and historical context\./);
+            assert.equal(v12.confirmedGenderOf({ description: 'Gender: Male\nAge: 21' }), 'male');
+            assert.equal(v12.confirmedGenderOf({ personality: '- **성별**: 여성' }), 'female');
+            assert.equal(v12.confirmedGenderOf({ description: 'Gender: Male', personality: '성별: 남' }), 'male');
+            assert.equal(v12.confirmedGenderOf({ description: 'Gender: Male\nGender: Female' }), '');
+            assert.equal(v12.confirmedGenderOf({ description: 'Gender: Non-binary', personality: 'Gender: Female' }), '');
+            assert.equal(v12.confirmedGenderOf({ description: 'Gender: Male / Female' }), '');
+            const oldSendTr = v12.api.ConnectionManagerRequestService.sendRequest;
+            const oldTrSet = v12.settings().translate;
+            const oldTrPrompt = v12.settings().trPrompt;
+            const oldAccA = v12.get().accounts.A;
+            const oldAccB = v12.get().accounts.B;
+            const oldPostsLen = v12.get().posts.length;
+            const trReqs = [];
+            try {
+                v12.settings().translate = true;
+                v12.settings().trPrompt = '';
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_, msgs) => {
+                    trReqs.push(msgs);
+                    if (msgs[1].content.includes('[Alex Miller')) {
+                        return { content: '1. [Alex Miller] @test 잘 지내?\n2. [Blair Carter] 잠깐만\n3. [공지] 내일 9시' };
+                    }
+                    if (msgs[1].content.includes('[Notice]')) return { content: '1. [공지] 내일 9시' };
+                    return { content: '1. 잘 지내?' };
+                };
+                const itemSingle = { by: 'A', text: 'Hey @test doing okay?', ko: '' };
+                await v12.translate([itemSingle]);
+                assert.equal(itemSingle.ko, '잘 지내?');
+                assert.match(trReqs[0][0].content, /Speaker: Alex Miller/);
+                assert.doesNotMatch(trReqs[0][0].content, /marks a line break/);
+                const itemMultiLine = { by: 'A', text: 'Line one\nLine two', ko: '' };
+                await v12.translate([itemMultiLine]);
+                assert.match(trReqs[1][0].content, /marks a line break/);
+                const slashTodo = [
+                    { text: 'a\nb', ko: '' },
+                    { text: 'leading', ko: '' },
+                    { text: 'trailing', ko: '' },
+                    { text: '24/7 https://example.com/a', ko: '' },
+                ];
+                v12.readTr([
+                    '1. 첫 줄  /  둘째 줄',
+                    '2. / 앞쪽만 있음',
+                    '3. 뒤쪽만 있음 /',
+                    '4. 24/7 https://example.com/a 열려 있음',
+                ].join('\n'), slashTodo, false);
+                assert.equal(slashTodo[0].ko, '첫 줄\n둘째 줄');
+                assert.equal(slashTodo[1].ko, '앞쪽만 있음');
+                assert.equal(slashTodo[2].ko, '뒤쪽만 있음');
+                assert.equal(slashTodo[3].ko, '24/7 https://example.com/a 열려 있음');
+                const itemMultiA = { by: 'A', text: 'Hey @test doing okay?', ko: '' };
+                const itemMultiB = { by: 'B', text: 'Hold on', ko: '' };
+                const itemMultiC = { by: 'A', text: '[Notice] Tomorrow at 9', ko: '' };
+                await v12.translate([itemMultiA, itemMultiB, itemMultiC]);
+                assert.match(trReqs[2][0].content, /do NOT include the \[Speaker\] label/);
+                assert.match(trReqs[2][1].content, /1\. \[Alex Miller/);
+                assert.match(trReqs[2][1].content, /2\. \[Blair Carter/);
+                assert.equal(itemMultiA.ko, '@test 잘 지내?');
+                assert.equal(itemMultiB.ko, '잠깐만');
+                assert.equal(itemMultiC.ko, '[공지] 내일 9시');
+                const retryPost = { id: 'p_retry_notice', by: 'A', text: '[Notice] Tomorrow at 9', ko: '', at: Date.now() - 1000, likes: 0 };
+                v12.get().posts.push(retryPost);
+                await v12.retryTranslation('p_retry_notice');
+                assert.equal(retryPost.ko, '[공지] 내일 9시');
+                assert.match(trReqs[3][0].content, /Speaker: Alex Miller/);
+            } finally {
+                v12.api.ConnectionManagerRequestService.sendRequest = oldSendTr;
+                v12.settings().translate = oldTrSet;
+                v12.settings().trPrompt = oldTrPrompt;
+                if (oldAccA) v12.get().accounts.A = oldAccA;
+                if (oldAccB) v12.get().accounts.B = oldAccB;
+                v12.get().posts.length = oldPostsLen;
+            }
+            console.log('PASS: Switter default translation prompt, confirmedGenderOf ambiguity guard, [공지] preservation, and retryTranslation');
+        }
+
+        // #23/#24 스위터 재번역(기존 번역 교체·동일 결과·실패/삭제/OFF 보호·중복 클릭·post-more 메뉴·sync 충돌·중복 생성 방지)
+        {
+            // (a) sync.js: 두 기기 ko 동시 변경 시 서버 확정(remote) 우선 + 좋아요/북마크 보존 + 원문 변경 보호
+            const koBase = { ...empty(), posts: [{ id: 'p_ko1', by: 'A', text: 'Original post', ko: '이전 번역', at: 1000, likedBy: [], savedBy: [] }] };
+            const koLocal = copy(koBase);
+            const koRemote = copy(koBase);
+            koLocal.posts[0].ko = '기기1 번역';
+            koLocal.posts[0].likedBy = ['me'];
+            koRemote.posts[0].ko = '기기2 번역';
+            koRemote.posts[0].savedBy = ['me'];
+            const koMerged = merge(koBase, koLocal, koRemote);
+            assert.equal(koMerged.posts[0].ko, '기기2 번역');
+            assert.deepEqual(koMerged.posts[0].likedBy, ['me']);
+            assert.deepEqual(koMerged.posts[0].savedBy, ['me']);
+
+            const txtLocal = copy(koBase);
+            const txtRemote = copy(koBase);
+            txtLocal.posts[0].ko = '구버전 번역';
+            txtRemote.posts[0].text = 'Edited remote post';
+            txtRemote.posts[0].ko = '새 원문 번역';
+            const txtMerged = merge(koBase, txtLocal, txtRemote);
+            assert.equal(txtMerged.posts[0].ko, '새 원문 번역');
+
+            // (b) 재번역(force: true) 성공/동일/실패/삭제 보호 + post-more 메뉴 노출(masterMode OFF)
+            const oldSendRt = v12.api.ConnectionManagerRequestService.sendRequest;
+            const oldTrSet = v12.settings().translate;
+            const oldShowKo = v12.settings().showKo;
+            const oldMaster = v12.settings().masterMode;
+            const oldPostsLen = v12.get().posts.length;
+            const oldSheet = v12.getView().sheet;
+            let rtReplyText = '1. 새로운 번역이야';
+            let rtShouldFail = false;
+            let rtCalls = 0;
+            try {
+                v12.settings().translate = true;
+                v12.settings().showKo = true;
+                v12.settings().masterMode = false;
+                v12.api.ConnectionManagerRequestService.sendRequest = async (_id, msgs) => {
+                    rtCalls++;
+                    if (rtShouldFail) throw Error('offline');
+                    return { content: rtReplyText };
+                };
+                const existing = { id: 'p_force_rt', by: 'A', text: 'Re-translate me please', ko: '기존 번역이야', at: Date.now() - 2000, likes: 3 };
+                v12.get().posts.push(existing);
+
+                // masterMode OFF에서도 post-more에 '번역 다시 하기' 표시
+                v12.setView({ sheet: { t: 'post-more', id: 'p_force_rt' } });
+                const pmHtml = v12.sheetHtml();
+                assert.match(pmHtml, /data-act="retranslate-post"/);
+                assert.match(pmHtml, /번역 다시 하기/);
+
+                // 중복 클릭 병합: 동시 2회 호출 시 번역 API 1회만 실행
+                await Promise.all([
+                    v12.retryTranslation('p_force_rt', { force: true }),
+                    v12.retryTranslation('p_force_rt', { force: true }),
+                ]);
+                assert.equal(rtCalls, 1);
+                assert.equal(existing.ko, '새로운 번역이야');
+                assert(existing.koUpdatedAt > 0);
+                assert.equal(existing.likes, 3);
+
+                // 실패 시 기존 번역 유지
+                rtShouldFail = true;
+                await v12.retryTranslation('p_force_rt', { force: true });
+                assert.equal(existing.ko, '새로운 번역이야');
+
+                // 동일 결과 시 기존 번역 유지
+                rtShouldFail = false;
+                rtReplyText = '1. 새로운 번역이야';
+                await v12.retryTranslation('p_force_rt', { force: true });
+                assert.equal(existing.ko, '새로운 번역이야');
+
+                // (c) directPost 3초 내 동일 본문 중복 등록 차단
+                const dupBefore = v12.get().posts.length;
+                v12.directPost('me', 'Duplicate check hello!');
+                v12.directPost('me', 'Duplicate check hello!');
+                assert.equal(v12.get().posts.length, dupBefore + 1);
+
+                // (d) toggleDraft 동시 2캐릭터 생성 차단 + pick 시트 흐림 표시 + 취소 후 해제
+                let holdResolve;
+                const holdGate = new Promise((res) => { holdResolve = res; });
+                let draftCalls = 0;
+                v12.api.ConnectionManagerRequestService.sendRequest = async () => {
+                    draftCalls++;
+                    await holdGate;
+                    return { content: '**Alex Miller** @alexm · 10:00\nSingle concurrent post.' };
+                };
+                v12.toggleDraft('A');
+                v12.setView({ sheet: { t: 'pick' } });
+                const pickHtml = v12.sheetHtml();
+                assert.match(pickHtml, /data-now="A"[^>]*>.*취소/s);
+                assert.match(pickHtml, /data-now="B"[^>]*style="opacity:\.45"/);
+                v12.toggleDraft('B');
+                assert.match(v12.sheetHtml(), /data-now="A"[^>]*>.*취소/s);
+                assert.match(v12.sheetHtml(), /data-now="B"[^>]*style="opacity:\.45"/);
+                assert(draftCalls <= 1, `expected at most 1 concurrent draft call, got ${draftCalls}`);
+                v12.toggleDraft('A');
+                holdResolve();
+                await new Promise((r) => setTimeout(r, 40));
+                assert.doesNotMatch(v12.sheetHtml(), /취소/);
+
+                // (e) 설정 → 자동 활동 → 계정별 자동 게시 접기/펼치기 및 계정 설정 연동
+                const prevOpenSec = v12.getView().openSec;
+                const curA = v12.get().accounts.A;
+                const curB = v12.get().accounts.B;
+                const savedAutoA = curA?.auto;
+                const savedAutoB = curB?.auto;
+                try {
+                    if (curA) curA.auto = true;
+                    if (curB) curB.auto = false;
+                    v12.setView({ openSec: { notify: false, prompt: false, adv: false, autoChars: false } });
+                    const closedHtml = v12.settingsPage();
+                    assert.match(closedHtml, /data-sec="autoChars"/);
+                    if (curA && curB) assert.match(closedHtml, /\d+\/\d+명/);
+                    v12.setView({ openSec: { notify: false, prompt: false, adv: false, autoChars: true } });
+                    const openHtml = v12.settingsPage();
+                    if (curA) {
+                        assert.match(openHtml, /data-acc="A" data-field="auto" checked/);
+                        assert.match(openHtml, /data-acc="A" data-field="autoReply"/);
+                    }
+                    if (curB) {
+                        assert.match(openHtml, /data-acc="B" data-field="auto"\s*>/);
+                        assert.match(openHtml, /data-acc="B" data-field="autoReply"/);
+                    }
+                    assert.match(openHtml, /<span>글<\/span>/);
+                    assert.match(openHtml, /<span>댓글<\/span>/);
+                    assert.match(openHtml, /data-set="autoReply"/);
+                    assert.match(openHtml, /data-sec="accLangs"/);
+                    assert.match(openHtml, /data-sec="storyChars"/);
+                    v12.setView({ openSec: { notify: false, prompt: false, adv: false, autoChars: false, storyChars: true, accLangs: true } });
+                    const extraHtml = v12.settingsPage();
+                    if (curA) {
+                        assert.match(extraHtml, /data-acc="A" data-field="storyRef"/);
+                        assert.match(extraHtml, /data-acc="A" data-field="lang"/);
+                    }
+                    const prevGlobalReply = v12.settings().autoReply;
+                    try {
+                        v12.settings().autoReply = false;
+                        const blocked = v12.pickRepliers({ id: 'p_global_off', by: 'me', text: 'hi @alexm' });
+                        assert.deepEqual(blocked.keys, []);
+                        assert.deepEqual(blocked.backTo, []);
+                    } finally {
+                        v12.settings().autoReply = prevGlobalReply;
+                    }
+                } finally {
+                    v12.setView({ openSec: prevOpenSec });
+                    if (curA) curA.auto = savedAutoA;
+                    if (curB) curB.auto = savedAutoB;
+                }
+            } finally {
+                v12.api.ConnectionManagerRequestService.sendRequest = oldSendRt;
+                v12.settings().translate = oldTrSet;
+                v12.settings().showKo = oldShowKo;
+                v12.settings().masterMode = oldMaster;
+                v12.get().posts.length = oldPostsLen;
+                v12.setView({ sheet: oldSheet });
+            }
+            console.log('PASS: Switter retranslation (force/coalesce/fail/same/post-more), sync ko conflict merge, duplicate post guard');
+        }
     } finally {
         photos.close();
+        v12.close();
         globalThis.fetch = oldFetch;
     }
 
