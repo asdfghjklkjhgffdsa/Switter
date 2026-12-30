@@ -108,14 +108,14 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
         },
     };
     return Function(...Object.keys(stubs), code + `
-        return { api: ctx(), settings, autoCount, mergeForSave, removePost, removePostPhoto, onMediaError, unusedPhotos, flushPhotoDeletes, replyText, expiredPhotos, cleanPhotos, refreshPhotoUsage, autoPhotoChance, photoModelFor, photoPrompt, photoPayload, photoJobs, photoRow, attachPhoto, makeReplies, parseActivity, targetOf, draft, toggleDraft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
+            return { api: ctx(), settings, autoCount, mergeForSave, removePost, removePostPhoto, onMediaError, unusedPhotos, flushPhotoDeletes, replyText, expiredPhotos, cleanPhotos, refreshPhotoUsage, autoPhotoChance, photoModelFor, photoPrompt, photoPayload, photoJobs, photoRow, attachPhoto, makeReplies, parseActivity, stripBracketTags, stripMarkdown, isExactDuplicatePost, targetOf, draft, drafting, isAccountDrafting, toggleDraft, llm, translate, retryTranslation, translationRow, loadDb, refresh, reserve, release, saveDb, writeDb, settingsPage, renderAccountSection, toggleAccountSection, patchAccountSetting, patchAccountCounts, patchPersonaSelect, patchGenerationLock, syncGenerationLockUI, syncSettingsPeriodicLocks, onPeriodicTick, settingsAvatar, observeSettingsAvatars, clearSettingsAvatarObserver, closePanel, setEnabled, render, getSettingsAccountLists, perDayControl, getPersonaOptions, personaLinkSelect, personaGroup, editSheet, onClick, onChange, decideHabits, linkedPersonaKey, blockedDuringSave, attach: el => { panel = el; }, get: () => db, wait: () => localQueue, dirty: () => dirty,
             follow, unfollow, full, who, knows, relType, relLine, setRelDir, setRelType, fromCard, sameNameOnly, isLinkedPair, REL_TYPES, fullNameOf, autoRelationInfo, nameEvidence, hasMutualNameReference, hasNameCollision, sharedLorebooks, sharedCharacterReferences, clearRelationCaches, clearStoryCaches, getRelationIndex, replyChance, pickRepliers,
             buildPostIndex, withRenderLookups, postIndex, threadTree, activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
             recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, storyMetaOf, calcStoryChance, buildStoryRefs, buildStoryRanges, buildStoryPromptBlock, planStoryByTokens, excerptStoryLineToTokens, estimateStoryTokens, getStoryTokenLimit, rememberPostStory, splitPostNote, pairContext, pairNotes, noteKey, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, checkNotes, accountHours, validHour, tick,
             connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
             swBlock, swReference, swRefBlock, swCheckGeneratedText, stripExtTags, generateRawIsolated, setMainBusy, waitMainIdle, withInject, peopleBlock, swExampleBlock, readTr, confirmedGenderOf, DEFAULT_TR_PROMPT, renderTextWithMentions, formatMentionsPlain, resolveOutgoingMentions, searchMentionAccounts, extractMentionHandles, mentionsHandle, adjustPicksForEdit, syncMentionPicks, applySwitterFontSize, llm,
-            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_TIME_RULE, FULL_TIME, SW_STORY_COMMON_RULE, SW_STORY_LATEST_RULE, SW_STORY_FREE_RULE, SW_STORY_REPLY_RULE, STORY_BLOCK_PREFIX, STORY_FRESH_POSTS, STORY_TOKEN_PRESETS, STORY_TOKENS_DEFAULT, STORY_FETCH_LIMIT, MASTER_PASSWORD, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
+            pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_TIME_RULE, FULL_TIME, SW_STORY_COMMON_RULE, SW_STORY_LATEST_RULE, SW_STORY_SECOND_RULE, SW_STORY_FREE_RULE, SW_STORY_REPLY_RULE, STORY_BLOCK_PREFIX, STORY_FRESH_POSTS, STORY_TOKEN_PRESETS, STORY_TOKENS_DEFAULT, STORY_FETCH_LIMIT, MASTER_PASSWORD, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, voiceOf, lineType, directPost, directReply,
             canAutoBio, translateBio, bioTranslationRow, retryBioTranslation,
             onClick, onInput, onChange, applyServer, setView: patch => Object.assign(view, patch), getView: () => view,
@@ -1094,7 +1094,7 @@ try {
             v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
                 if (messages[1].content.includes('<participants>')) return { content: '{"replies":[]}' };
                 if (messages[1].content === '1. Coffee time') return { content: '1. 커피 타임' };
-                assert.match(messages[1].content, /14–26 English words.*surrounding space.*lifestyle.*Avoid close-ups of food\/objects.*landmarks.*identifiable faces.*names.*style tags/);
+                assert.match(messages[1].content, /14–26 English words.*candid, natural phone photo.*lifestyle.*everyday moments, places, food, objects.*Avoid identifiable faces.*text\/names.*style tags/);
                 return { content: '**Alex Miller** @alexm · 10:00\nCoffee time\n[Place: Student Union]\n[Photo: ' + dormScene + ']' };
             };
             const countAtStart = v12.get().posts.length;
@@ -1905,6 +1905,7 @@ try {
                 assert.equal(post0.genInfo.manualBonus, 0);
                 assert.equal(post0.genInfo.storyProb, 100);
                 assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_LATEST_RULE));
+                assert(!dynCalls.at(-1)[1].content.includes(v12.SW_STORY_SECOND_RULE));
                 assert(!dynCalls.at(-1)[1].content.includes('<inspiration>'));
                 assert.equal(accA.storyGenCount, 1);
                 assert(post0.genInfo.refs.some(r => r.kind === 'latest' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.date)));
@@ -1924,7 +1925,9 @@ try {
                 assert.equal(post1.genInfo.trigger, 'auto');
                 assert.equal(post1.genInfo.storyCount, 1);
                 assert.equal(post1.genInfo.storyProb, 100);
-                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_LATEST_RULE));
+                assert(dynCalls.at(-1)[1].content.includes(v12.SW_STORY_SECOND_RULE));
+                assert(!dynCalls.at(-1)[1].content.includes(v12.SW_STORY_LATEST_RULE));
+                assert(!dynCalls.at(-1)[1].content.includes('unrelated in your everyday life'));
                 assert(!dynCalls.at(-1)[1].content.includes('<inspiration>'));
                 assert.equal(accA.storyGenCount, 2);
 
@@ -3109,7 +3112,7 @@ try {
         await v12.makeReplies(pBreakup);
         assert(calls10.length >= 1);
         assert.match(calls10[0][0].content, /Keep each character's era, world, and values intact/);
-        assert.match(calls10[0][0].content, /Use private relationship context only for the named pair/);
+        assert.match(calls10[0][0].content, /Use the relationship context for the named pair naturally/);
         assert(calls10[0][0].content.includes(v12.SW_TIME_RULE));
         assert.match(calls10[0][1].content, /\[Private relationship with @/);
         assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
@@ -3135,7 +3138,7 @@ try {
         await v12.directReply('persona:p1', pCharPost.id, 'Are you okay?');
         assert.equal(calls10.length, 1);
         assert.match(calls10[0][0].content, /Keep each character's era, world, and values intact/);
-        assert.match(calls10[0][0].content, /Use <story> only for current relationship boundaries/);
+        assert.match(calls10[0][0].content, /Use <story> for the current relationship and shared context/);
         assert.match(calls10[0][1].content, /We are breaking up right now\. Goodbye\./);
 
         const checkBack = messages => {
@@ -3215,7 +3218,7 @@ try {
                     assert(prompts.at(-1).includes(v12.SW_STORY_FREE_RULE));
                     for (const n of [1,3,5]) assert.equal(ids.includes(n),ids.includes(n+1));
                 } else {
-                    assert(prompts.at(-1).includes(v12.SW_STORY_LATEST_RULE));
+                    assert(prompts.at(-1).includes(i === 0 ? v12.SW_STORY_LATEST_RULE : v12.SW_STORY_SECOND_RULE));
                     assert(ids.includes(7) && ids.includes(8));
                     for (let k = 1; k < ids.length; k++) assert(ids[k] > ids[k - 1]);
                 }
@@ -3244,7 +3247,7 @@ try {
         const cachedCalls = [];
         const originalMock = v12.api.ConnectionManagerRequestService.sendRequest;
         v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
-            if (messages[0].content.includes('Use <story> only')) {
+            if (messages[0].content.includes('Use <story> for')) {
                 cachedCalls.push(messages[1].content);
                 return {content:'오늘은 그만.'};
             }
@@ -4062,6 +4065,989 @@ try {
                 v12.setView({ sheet: oldSheet });
             }
             console.log('PASS: Switter retranslation (force/coalesce/fail/same/post-more), sync ko conflict merge, duplicate post guard');
+        }
+
+        // #25 스위터 리뷰 수정 회귀 테스트(대괄호 일괄 제거·마크다운 제거·임의 위치 추측 제거·중복 판정 완화·2회차 본편 지침·재생성 시간/원인 분리)
+        {
+            // (a) AI 출력 대괄호 태그 일괄 제거 + 마크다운 선행 제거 + 표시 단계 보존
+            assert.equal(v12.stripBracketTags('[Dorm]'), '');
+            assert.equal(v12.stripBracketTags('[Cafe]'), '');
+            assert.equal(v12.stripBracketTags('[공지] 내일 아침 9시'), '내일 아침 9시');
+            assert.equal(v12.stripBracketTags('[긴급]'), '');
+            assert.equal(v12.stripBracketTags('[Notice] class cancelled'), 'class cancelled');
+            assert.equal(v12.stripBracketTags('hello\n[spoilers ahead]'), 'hello');
+            assert.equal(v12.stripBracketTags('Good night\n[Mood: sleepy]\n[Photo]\n[Place: Dorm]'), 'Good night');
+            assert.equal(v12.stripMarkdown('See [docs](https://example.com) now'), 'See docs now');
+            assert.equal(v12.stripMarkdown('![pic](https://example.com/a.png)'), 'pic');
+            assert.equal(
+                v12.stripMarkdown('***bold italic*** **bold** __under__ ~~strike~~ *italic* _em_ `code`'),
+                'bold italic bold under strike italic em code',
+            );
+            assert.equal(v12.stripMarkdown('## Heading line'), 'Heading line');
+            assert.equal(
+                v12.stripMarkdown('#hashtag @rhodes_rush 2 * 3 안녕~~ ^_^ [공지] https://example.com'),
+                '#hashtag @rhodes_rush 2 * 3 안녕~~ ^_^ [공지] https://example.com',
+            );
+            assert.equal(v12.replyText('**check** [docs](https://example.com) [Location: Cafe]\n[Dorm]'), 'check docs');
+            assert.match(v12.renderTextWithMentions('[공지] 내일 9시'), /\[공지\] 내일 9시/);
+
+            const bracketSrcItem = [{ text: 'Plain text without brackets', ko: '' }];
+            v12.readTr('1. **내일** *9시* [링크](https://example.com) `확인` [Dorm]', bracketSrcItem, false);
+            assert.equal(bracketSrcItem[0].ko, '내일 9시 링크 확인');
+
+            const bracketKeepItem = [{ text: '[Notice] Tomorrow at 9', ko: '' }];
+            v12.readTr('1. [공지] 내일 9시', bracketKeepItem, false);
+            assert.equal(bracketKeepItem[0].ko, '[공지] 내일 9시');
+
+            const parsedMarkdown = v12.parseActivity('**Alex** @alexm · 10:00\n**중요** *안내* ~~취소~~ [문서](https://example.com) @rhodes_rush #tag 안녕~~\n[Dorm]');
+            assert.deepEqual(parsedMarkdown[0].body, ['중요 안내 취소 문서 @rhodes_rush #tag 안녕~~']);
+            assert.equal(parsedMarkdown[0].place || '', '');
+
+            const parsedDorm = v12.parseActivity('**Alex** @alexm · 10:00\nhello\n[Dorm]');
+            assert.deepEqual(parsedDorm[0].body, ['hello']);
+            assert.equal(parsedDorm[0].place || '', '');
+
+            const parsedSpoiler = v12.parseActivity('**Alex** @alexm · 10:00\nhello\n[spoilers ahead]');
+            assert.deepEqual(parsedSpoiler[0].body, ['hello']);
+            assert.equal(parsedSpoiler[0].place || '', '');
+
+            const parsedMeta = v12.parseActivity('**Alex** @alexm · 10:00\nhello\n[Place: Dorm]\n[Location: Cafe]\n[Mood: sleepy]\n[Photo]');
+            assert.deepEqual(parsedMeta[0].body, ['hello']);
+            assert.equal(parsedMeta[0].place, 'Dorm');
+
+            // (b) 1.3.3 중복 검사: 완전 동일 원글만 차단, 공백 정리만 적용, 대소문자·문장부호·이모지·유사 문장은 허용
+            assert.equal(v12.isExactDuplicatePost('커피 마시고 싶다', ['커피 마시고 싶다']), true);
+            assert.equal(v12.isExactDuplicatePost('  커피   마시고 싶다  ', ['커피 마시고 싶다']), true);
+            for (const [prev, next] of [
+                ['커피 마시고 싶다', '커피 마시고 싶다…'],
+                ['걍 검은색 입을걸', '검은색 입을걸 그랬나'],
+                ['shut up', 'SHUT UP'],
+                ['오늘도 피곤하다', '오늘도 피곤하다 😭'],
+                ['내일 축제 정말 기대된다', '내일 축제 결국 취소됐다'],
+                ['black shirt looks great', 'black shirt got ruined today'],
+                ['I cannot believe we actually stayed up until 3am talking about everything.', 'I cannot believe we actually stayed up until 3am talking about everything!'],
+                ['Still thinking about that quiet rainy walk past the old station bakery tonight', 'Really still thinking about that quiet rainy walk past the old station bakery tonight with warm bread'],
+            ]) {
+                assert.equal(v12.isExactDuplicatePost(next, [prev]), false, `should allow: ${prev} vs ${next}`);
+            }
+
+            // (c) 2회차 본편 지침 문구 확인
+            assert(!/unrelated/i.test(v12.SW_STORY_SECOND_RULE));
+            assert.match(v12.SW_STORY_SECOND_RULE, /Stay grounded in the latest experience/);
+
+            // (d) 1.3.3 중복 재생성 제거, 부작용 차단, 복수 활동 유지, 수동 토스트, 응답 오류 재시도, generationId 차감
+            const oldSendDup = v12.api.ConnectionManagerRequestService.sendRequest;
+            const oldTrDup = v12.settings().translate;
+            const oldMasterDup = v12.settings().masterMode;
+            const oldAutoReplyDup = v12.settings().autoReply;
+            const oldPhotoAutoDup = v12.settings().photoAuto;
+            const oldSheetDup = v12.getView().sheet;
+            const oldPostsLenDup = v12.get().posts.length;
+            const accADup = v12.get().accounts.A;
+            const oldJobDup = accADup?.job;
+            const oldStoryCountDup = accADup?.storyGenCount;
+            const oldStorySigDup = accADup?.storyGenSig;
+            const oldStoryUseDup = accADup?.storyUse ? { ...accADup.storyUse } : undefined;
+            const oldUsedKwDup = accADup?.usedKw ? [...accADup.usedKw] : undefined;
+            const dupPromptCalls = [];
+            let trCallCount = 0;
+            let replyCallCount = 0;
+            let dupPlan = [];
+            const seedText = 'Exact duplicate check seed post for 133 test.';
+            const otherSeed = { id: 'p_dup_other_133', by: 'B', text: 'Lovely evening out', at: Date.now() - 4000, likes: 0, likedBy: [] };
+            v12.get().posts.push(
+                { id: 'p_dup_seed_133', by: 'A', text: seedText, at: Date.now() - 5000, likes: 0 },
+                otherSeed,
+            );
+            v12.settings().translate = true;
+            v12.settings().masterMode = false;
+            v12.settings().autoReply = true;
+            v12.settings().photoAuto = false;
+            v12.api.ConnectionManagerRequestService.sendRequest = async (_, messages) => {
+                const sysText = String(messages?.[0]?.content || '');
+                const userText = String(messages?.[1]?.content || '');
+                if (sysText.includes('Translate posts')) { trCallCount++; return { content: '1. 번역됨' }; }
+                if (sysText.includes('"replies"') || userText.includes('<participants>')) { replyCallCount++; return { content: '{"replies":[]}' }; }
+                dupPromptCalls.push(messages);
+                const next = dupPlan.shift() ?? '';
+                if (next instanceof Error) throw next;
+                return { content: next };
+            };
+            const runDraftWithJob = async (job, force = true) => {
+                v12.drafting.set('A', job);
+                accADup.job = job.id;
+                try {
+                    return await v12.draft('A', force, job);
+                } finally {
+                    v12.drafting.delete('A');
+                    if (oldJobDup === undefined) delete accADup.job; else accADup.job = oldJobDup;
+                }
+            };
+            try {
+                // 4, 5, 8: 완전 동일 중복 시 LLM 1회만, 번역·사진·댓글 호출 0회, storyGenCount/storyUse/글감 미소비
+                const beforeCount = Number(accADup.storyGenCount || 0);
+                const beforeUse = JSON.stringify(accADup.storyUse || {});
+                const beforeKw = JSON.stringify(accADup.usedKw || []);
+                dupPromptCalls.length = 0; trCallCount = 0; replyCallCount = 0;
+                dupPlan = [`**Alex Miller** @alexm · 10:00\n${seedText}`];
+                const jobDropped = { id: 'job_dup_drop_133', ctrl: new AbortController(), startedAt: Date.now() };
+                const droppedRes = await runDraftWithJob(jobDropped, true);
+                assert.equal(droppedRes, null);
+                assert.equal(jobDropped.droppedByDuplicate, true);
+                assert.equal(dupPromptCalls.length, 1, 'duplicate must NOT trigger second LLM call');
+                assert.equal(trCallCount, 0, 'dropped duplicate must NOT call translation');
+                assert.equal(replyCallCount, 0, 'dropped duplicate must NOT trigger replies');
+                assert.equal(Number(accADup.storyGenCount || 0), beforeCount);
+                assert.equal(JSON.stringify(accADup.storyUse || {}), beforeUse);
+                assert.equal(JSON.stringify(accADup.usedKw || []), beforeKw);
+
+                // 7: 일반 모드(masterMode=false)에서도 수동 중복 안내 토스트 표시 (격리 클라이언트)
+                const t133 = client(new Map(), true, transport('toast133'));
+                await t133.loadDb(true);
+                t133.api.characters = [{ avatar: 'A', name: 'Alex Miller', description: 'chill student' }];
+                t133.get().accounts.A = { handle: 'alexm', bio: 'hi', followers: 100, auto: true, perDay: 2 };
+                t133.get().posts.push({ id: 'p_toast_seed_133', by: 'A', text: seedText, at: Date.now() - 5000, likes: 0 });
+                t133.settings().translate = false;
+                t133.settings().masterMode = false;
+                t133.saveDb();
+                await t133.writeDb();
+                t133.settings().profile = 'p1';
+                t133.api.extensionSettings.connectionManager = { profiles: [{ id: 'p1', name: 'mock' }], selectedProfile: 'p1' };
+                t133.api.ConnectionManagerRequestService = { sendRequest: async () => ({ content: `**Alex Miller** @alexm · 10:00\n${seedText}` }) };
+                const toasts133 = [];
+                const origConsoleInfo = console.info;
+                console.info = (...args) => { toasts133.push(args.join(' ')); origConsoleInfo(...args); };
+                try {
+                    t133.toggleDraft('A');
+                    for (let i = 0; i < 120 && t133.drafting.has('A'); i++) await new Promise((r) => setTimeout(r, 10));
+                    await t133.wait();
+                    assert(toasts133.some((m) => m.includes('최근에 같은 글을 올렸어요.')), `expected manual dup toast, got ${JSON.stringify(toasts133)}`);
+                } finally {
+                    console.info = origConsoleInfo;
+                    t133.close();
+                }
+
+                // 6: 자동 복수 활동 3개 중 1개만 중복 + 동일 응답 내 동일 원글 2개
+                v12.settings().translate = false;
+                dupPromptCalls.length = 0;
+                dupPlan = [
+                    [
+                        `**Alex Miller** @alexm · 10:00\n${seedText}`,
+                        '***',
+                        '**Alex Miller** @alexm · 10:01\nUnique auto post 133.',
+                        '***',
+                        '**Alex Miller** @alexm · 10:02\nUnique auto post 133.',
+                    ].join('\n'),
+                ];
+                const lenBeforeAuto = v12.get().posts.length;
+                const jobAutoMulti = { id: 'job_auto_multi_133', ctrl: new AbortController(), startedAt: Date.now() };
+                const autoMultiRes = await runDraftWithJob(jobAutoMulti, false);
+                assert(autoMultiRes?.text === 'Unique auto post 133.');
+                const addedAuto = v12.get().posts.slice(lenBeforeAuto);
+                assert.equal(addedAuto.length, 1, 'duplicate against history and duplicate inside same response must both be dropped');
+                assert.equal(dupPromptCalls.length, 1);
+                assert(!('dupRetried' in (autoMultiRes.genInfo?.timing || {})));
+                assert(!('dupRetryMs' in (autoMultiRes.genInfo?.timing || {})));
+                assert(!('dupRetryWaitMs' in (autoMultiRes.genInfo?.timing || {})));
+                assert(!('dupRetryRetries' in (autoMultiRes.genInfo?.timing || {})));
+                assert(autoMultiRes.genInfo?.generationId, 'new post must carry generationId');
+
+                // 9: 정상적인 빈 응답 재시도는 유지
+                dupPromptCalls.length = 0;
+                dupPlan = ['', '**Alex Miller** @alexm · 10:05\nRecovered after empty response.'];
+                const jobEmpty = { id: 'job_empty_retry_133', ctrl: new AbortController(), startedAt: Date.now() };
+                const recovered = await runDraftWithJob(jobEmpty, true);
+                assert.equal(recovered?.text, 'Recovered after empty response.');
+                assert.equal(dupPromptCalls.length, 2, 'empty response retry must remain intact');
+
+                // SKIP은 droppedByDuplicate=false
+                dupPromptCalls.length = 0;
+                dupPlan = ['SKIP'];
+                const jobSkip = { id: 'job_dup_skip_133', ctrl: new AbortController(), startedAt: Date.now() };
+                const skipRes = await runDraftWithJob(jobSkip, false);
+                assert.equal(skipRes, null);
+                assert(!jobSkip.droppedByDuplicate);
+                assert.equal(dupPromptCalls.length, 1);
+
+                // 11, 12, 13: 복수 원글 generationId 공유 차감 + storyApplied=false 보호 + 구버전 게시물 및 timing 호환
+                accADup.storyGenSig = 'sig_133';
+                accADup.storyGenCount = 2;
+                const pGen1 = { id: 'p_gen_133_a', by: 'A', text: 'g1', at: Date.now(), likes: 0, genInfo: { generationId: 'gid_133', storyApplied: true, storySig: 'sig_133', storyPolicy: 'free' } };
+                const pGen2 = { id: 'p_gen_133_b', by: 'A', text: 'g2', at: Date.now(), likes: 0, genInfo: { generationId: 'gid_133', storyApplied: true, storySig: 'sig_133', storyPolicy: 'free' } };
+                const pNoStory = { id: 'p_nostory_133', by: 'A', text: 'ns', at: Date.now(), likes: 0, genInfo: { generationId: 'gid_ns', storyApplied: false, storySig: '', storyPolicy: 'none' } };
+                const pLegacy = {
+                    id: 'p_legacy_133', by: 'A', text: 'old', at: Date.now(), likes: 0,
+                    genInfo: { storySig: 'sig_133', storyPolicy: 'free', storyChars: 500, timing: { prepMs: 1, genMs: 2, dupRetried: true, dupRetryMs: 3, totalMs: 6 } },
+                };
+                v12.get().posts.push(pGen1, pGen2, pNoStory, pLegacy);
+
+                v12.removePost('p_nostory_133');
+                assert.equal(accADup.storyGenCount, 2, 'storyApplied=false must not decrement storyGenCount');
+
+                v12.removePost('p_gen_133_a');
+                assert.equal(accADup.storyGenCount, 2, 'deleting 1 of 2 sibling posts must keep storyGenCount');
+
+                v12.removePost('p_gen_133_b');
+                assert.equal(accADup.storyGenCount, 1, 'deleting last sibling post must decrement storyGenCount by 1');
+
+                // 구버전 timing(dupRetried 포함) 마스터 모드 렌더링 오류 없음 + 중복 재생성 줄 미표시
+                v12.settings().masterMode = true;
+                v12.setView({ sheet: { t: 'gen-info', id: 'p_legacy_133' } });
+                const legacyHtml = v12.sheetHtml();
+                assert.match(legacyHtml, /글 생성 정보/);
+                assert.doesNotMatch(legacyHtml, /중복 재생성/);
+
+                // 구버전 generationId 없는 게시물 호환 차감
+                v12.removePost('p_legacy_133');
+                assert.equal(accADup.storyGenCount, 0, 'legacy post without generationId must still decrement by 1');
+            } finally {
+                v12.api.ConnectionManagerRequestService.sendRequest = oldSendDup;
+                v12.settings().translate = oldTrDup;
+                v12.settings().masterMode = oldMasterDup;
+                v12.settings().autoReply = oldAutoReplyDup;
+                v12.settings().photoAuto = oldPhotoAutoDup;
+                v12.setView({ sheet: oldSheetDup });
+                v12.get().posts.length = oldPostsLenDup;
+                if (oldJobDup === undefined) delete accADup.job; else accADup.job = oldJobDup;
+                if (oldStoryCountDup === undefined) delete accADup.storyGenCount; else accADup.storyGenCount = oldStoryCountDup;
+                if (oldStorySigDup === undefined) delete accADup.storyGenSig; else accADup.storyGenSig = oldStorySigDup;
+                if (oldStoryUseDup === undefined) delete accADup.storyUse; else accADup.storyUse = oldStoryUseDup;
+                if (oldUsedKwDup === undefined) delete accADup.usedKw; else accADup.usedKw = oldUsedKwDup;
+                v12.drafting.delete('A');
+            }
+            console.log('PASS: Switter 1.3.3 (exact duplicate only, no dup retry, manual toast, multi-post generationId delete, legacy compatibility)');
+
+            // 1.3.3 추가 개발: 전역 설정 계정별 자동 활동(글·댓글·하루 글 수) + 계정별 페르소나 연결 회귀 테스트 18종
+            const g133 = client(new Map(), true, transport('global133'));
+            try {
+                await g133.loadDb(true);
+                g133.api.characters = [
+                    { avatar: 'A', name: 'Ajax Darkh', description: 'loud friend' },
+                    { avatar: 'B', name: 'David Kim', description: 'calm roommate' },
+                ];
+                g133.api.powerUserSettings = {
+                    personas: { 'june_1.png': 'June', 'june_2.png': 'June', 'alice.png': 'Alice' },
+                    persona_descriptions: {
+                        'june_1.png': { description: 'first June', connections: [{ type: 'character', id: 'A' }] },
+                        'june_2.png': { description: 'second June', connections: [] },
+                        'alice.png': { description: 'Alice', connections: [] },
+                    },
+                };
+                g133.get().accounts = {
+                    A: { handle: 'king.ajax', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true },
+                    B: { handle: 'david', bio: 'hi', auto: true, autoReply: false, perDay: 1.5, storyRef: true },
+                    'persona:june_1.png': { handle: 'june1', bio: 'p1', auto: false, autoReply: true, perDay: 1, storyRef: false },
+                };
+                g133.settings().auto = true;
+                g133.settings().autoReply = true;
+                g133.attach({ hidden: true, contains: () => true, setAttribute: () => {}, querySelector: () => null, querySelectorAll: () => [] });
+
+                // 1, 2, 3, 4, 5: 글·댓글 토글, 하루 글 수 독립 변경, 0~6/0.5 단위, 글 OFF 후 유지, 순서(글→댓글→하루 글 수)
+                const clickStep = async (key, step) => {
+                    const fakeBtn = { disabled: false, dataset: { step: String(step), stepKey: key } };
+                    await g133.onClick({ target: { closest: () => fakeBtn }, preventDefault: () => {} });
+                };
+                const fireChange = async (el) => {
+                    await g133.onChange({ target: el });
+                };
+                g133.setView({ openSec: { autoChars: true, personaLinks: true, storyChars: false, notify: false, prompt: false, adv: false, accLangs: false }, sheet: null });
+                const openHtml1 = g133.settingsPage();
+                assert.match(openHtml1, /data-acc="A" data-field="auto"[\s\S]*data-acc="A" data-field="autoReply"[\s\S]*data-step-key="A"/);
+                assert.match(openHtml1, /2\/3명/); // A(2), B(1.5) 활성; persona(auto:false) 제외
+
+                // 1: 특정 계정 글 토글 OFF (다른 계정 영향 없음, perDay 보존)
+                await fireChange({ type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'A', field: 'auto' } });
+                assert.equal(g133.get().accounts.A.auto, false);
+                assert.equal(g133.get().accounts.A.perDay, 2);
+                assert.equal(g133.get().accounts.B.auto, true);
+                assert.match(g133.settingsPage(), /sw-per-day compact is-off/);
+                assert.match(g133.settingsPage(), /1\/3명/);
+
+                // 5: 글 다시 ON 시 기존 글 수 유지
+                await fireChange({ type: 'checkbox', tagName: 'INPUT', checked: true, dataset: { acc: 'A', field: 'auto' } });
+                assert.equal(g133.get().accounts.A.auto, true);
+                assert.equal(g133.get().accounts.A.perDay, 2);
+
+                // 2: 특정 계정 댓글 토글 변경
+                await fireChange({ type: 'checkbox', tagName: 'INPUT', checked: true, dataset: { acc: 'B', field: 'autoReply' } });
+                assert.equal(g133.get().accounts.B.autoReply, true);
+                assert.equal(g133.get().accounts.A.autoReply, true);
+
+                // 3, 4: 하루 글 수 0.5 단위 증감, 0~6 클램프, perDaySet=true, 다른 계정 영향 없음, 0이면 활성 카운트 제외
+                await clickStep('A', 0.5);
+                assert.equal(g133.get().accounts.A.perDay, 2.5);
+                assert.equal(g133.get().accounts.A.perDaySet, true);
+                assert.equal(g133.get().accounts.B.perDay, 1.5);
+                for (let i = 0; i < 12; i++) await clickStep('A', 0.5);
+                assert.equal(g133.get().accounts.A.perDay, 6);
+                for (let i = 0; i < 16; i++) await clickStep('B', -0.5);
+                assert.equal(g133.get().accounts.B.perDay, 0);
+                assert.match(g133.settingsPage(), /1\/3명/); // B perDay=0 → 활성 카운트 제외
+
+                // 6, 7: 전역 ↔ 개별 설정 반영
+                const editA = g133.editSheet('A');
+                assert.match(editA, /data-step-key="A"/);
+                assert.match(editA, /<b>6개<\/b>/);
+                g133.setView({ sheet: { t: 'edit', key: 'A' } });
+                await g133.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: '-0.5' } }) }, preventDefault: () => {} });
+                assert.equal(g133.get().accounts.A.perDay, 5.5);
+                assert.match(g133.settingsPage(), /<b>5\.5<\/b>/);
+
+                // 8: 성격 추천 재분석 시 수동 지정 글 수 보존 (perDaySet=true)
+                const oldSendH = g133.api.ConnectionManagerRequestService?.sendRequest;
+                g133.settings().profile = 'p1';
+                g133.api.extensionSettings.connectionManager = { profiles: [{ id: 'p1', name: 'mock' }], selectedProfile: 'p1' };
+                g133.api.ConnectionManagerRequestService = {
+                    sendRequest: async () => ({ content: '{"known":50,"stranger":10,"perDay":1,"why":"test"}' }),
+                };
+                try {
+                    await g133.decideHabits('A');
+                    assert.equal(g133.get().accounts.A.perDay, 5.5, 'perDaySet=true must preserve manual perDay');
+                    assert.equal(g133.get().accounts.A.perDayRec, 1);
+                } finally {
+                    if (oldSendH) g133.api.ConnectionManagerRequestService.sendRequest = oldSendH;
+                }
+
+                // 9: 전체 자동 게시/자동 답글 OFF 시 계정별 설정값 유지
+                g133.settings().auto = false;
+                g133.settings().autoReply = false;
+                assert.equal(g133.get().accounts.A.auto, true);
+                assert.equal(g133.get().accounts.A.perDay, 5.5);
+                assert.equal(g133.get().accounts.B.autoReply, true);
+                g133.settings().auto = true;
+                g133.settings().autoReply = true;
+
+                // 10, 11, 12, 13: 전역 페르소나 목록(페르소나 계정 제외), 동명이인 식별자 구분, 전역→개별 반영, 자동 연결 복귀
+                const pHtml = g133.settingsPage();
+                assert.match(pHtml, /계정별 페르소나 연결/);
+                assert.match(pHtml, /2명/); // A, B만 (persona:june_1.png 제외)
+                assert.match(pHtml, /value="june_1\.png"/);
+                assert.match(pHtml, /value="june_2\.png"/);
+                assert.doesNotMatch(pHtml, /sw-persona-row[\s\S]*@june1/);
+
+                // 14, 15: 페르소나 변경 시 캐시·pairNotes 무효화 및 이전 페르소나 메모 혼입 방지
+                g133.pairNotes.set(g133.noteKey('A', 'persona:june_1.png'), { text: 'OLD_JUNE_NOTE', at: Date.now() });
+                await fireChange({ type: 'select-one', tagName: 'SELECT', value: 'june_2.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(g133.get().accounts.A.persona, 'june_2.png');
+                assert.equal(g133.pairNotes.size, 0, 'changing persona must clear pairNotes');
+                assert.match(g133.personaGroup('A', g133.get().accounts.A), /value="june_2\.png" selected/);
+
+                // 12: 직접 지정 해제 → 자동 연결 복귀 (june_1.png)
+                await fireChange({ type: 'select-one', tagName: 'SELECT', value: '', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(g133.get().accounts.A.persona, '');
+                assert.equal(g133.connectedPersona('A'), 'june_1.png');
+                assert.equal(g133.linkedPersonaKey('A'), 'persona:june_1.png');
+                assert.match(g133.settingsPage(), /자동 \(June\)/);
+
+                // 16: 다른 기기에서 변경한 계정 설정 동기화(mergeForSave)
+                const baseDb = JSON.parse(JSON.stringify(g133.get()));
+                const localDb = JSON.parse(JSON.stringify(g133.get()));
+                const remoteDb = JSON.parse(JSON.stringify(g133.get()));
+                remoteDb.accounts.A.perDay = 3.5;
+                remoteDb.accounts.A.persona = 'alice.png';
+                const merged133 = g133.mergeForSave(baseDb, localDb, remoteDb);
+                assert.equal(merged133.accounts.A.perDay, 3.5);
+                assert.equal(merged133.accounts.A.persona, 'alice.png');
+
+                // 17: 100개 계정에서 접힌 설정 목록 HTML 생성 생략
+                const savedAccs = g133.get().accounts;
+                const savedChars = g133.api.characters;
+                g133.api.characters = Array.from({ length: 100 }, (_, i) => ({ avatar: `C${i}`, name: `Char ${i}`, description: '' }));
+                g133.get().accounts = Object.fromEntries(g133.api.characters.map((c, i) => [c.avatar, { handle: `c${i}`, auto: true, perDay: 1 }]));
+                g133.setView({ openSec: { autoChars: false, personaLinks: false, storyChars: false, notify: false, prompt: false, adv: false, accLangs: false } });
+                const collapsedHtml = g133.settingsPage();
+                assert.match(collapsedHtml, /100\/100명/);
+                assert.doesNotMatch(collapsedHtml, /sw-auto-row/);
+                assert.doesNotMatch(collapsedHtml, /sw-persona-row/);
+                g133.api.characters = savedChars;
+                g133.get().accounts = savedAccs;
+
+                // 18: 기존 저장 데이터 마이그레이션 없이 정상 동작 (perDaySet·autoReply·persona 누락)
+                g133.get().accounts.Legacy = { handle: 'legacy', auto: true, perDay: 1 };
+                g133.api.characters.push({ avatar: 'Legacy', name: 'Legacy Char', description: '' });
+                g133.setView({ openSec: { autoChars: true, personaLinks: true, storyChars: false, notify: false, prompt: false, adv: false, accLangs: false } });
+                const legHtml = g133.settingsPage();
+                assert.match(legHtml, /Legacy Char/);
+                assert.match(legHtml, /data-step-key="Legacy"/);
+                console.log('PASS: Switter 1.3.3 global settings (auto activity 글/댓글/하루글수, persona links, cache invalidation, sync, 100-account lazy render, legacy)');
+            } finally {
+                g133.close();
+            }
+
+            // 1.3.3 추가 개발: 생성 중 페르소나 변경 잠금 (수동·자동·취소·실패·완료·busyUntil·만료·서버 변경 폐기)
+            const pl = client(new Map(), true, transport('personaLock133'));
+            try {
+                await pl.loadDb(true);
+                pl.api.characters = [
+                    { avatar: 'A', name: 'Ajax Darkh', description: 'loud friend' },
+                    { avatar: 'B', name: 'David Kim', description: 'calm roommate' },
+                ];
+                pl.api.powerUserSettings = {
+                    personas: { 'june_1.png': 'June', 'june_2.png': 'June 2', 'alice.png': 'Alice' },
+                    persona_descriptions: {
+                        'june_1.png': { description: 'first June', connections: [{ type: 'character', id: 'A' }] },
+                        'june_2.png': { description: 'second June', connections: [] },
+                        'alice.png': { description: 'Alice', connections: [] },
+                    },
+                };
+                pl.get().offAt = 0;
+                pl.get().accounts = {
+                    A: { handle: 'king.ajax', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: 'june_1.png', nextAt: 0 },
+                    B: { handle: 'david', bio: 'hi', auto: true, autoReply: true, perDay: 1, storyRef: true, persona: '', nextAt: Date.now() + 86400_000 },
+                };
+                pl.settings().enabled = true;
+                pl.settings().auto = true;
+                pl.settings().autoReply = true;
+                pl.settings().activeStart = 0;
+                pl.settings().activeEnd = 24;
+                pl.settings().timeMode = 'me';
+                pl.settings().translate = false;
+                pl.settings().profile = 'p1';
+                pl.api.extensionSettings.connectionManager = { profiles: [{ id: 'p1', name: 'mock' }], selectedProfile: 'p1' };
+                pl.saveDb();
+                await pl.writeDb();
+                pl.attach({ hidden: true, contains: () => true, setAttribute: () => {}, querySelector: () => null, querySelectorAll: () => [] });
+                pl.setView({ openSec: { autoChars: true, personaLinks: true, storyChars: false, notify: false, prompt: false, adv: false, accLangs: false }, sheet: null });
+
+                const waitTick = () => new Promise((r) => setTimeout(r, 30));
+                const waitFor = async (fn, ms = 2000) => {
+                    const start = Date.now();
+                    while (!fn()) {
+                        if (Date.now() - start > ms) throw new Error('waitFor timeout');
+                        await new Promise((r) => setTimeout(r, 15));
+                    }
+                };
+                const plChange = (el) => pl.onChange({ target: el });
+                const plStep = (key, step) => pl.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: String(step), stepKey: key } }) }, preventDefault: () => {} });
+                const assertLockedUI = (key, expectedLocked) => {
+                    const gHtml = pl.settingsPage();
+                    const iHtml = pl.personaGroup(key, pl.get().accounts[key]);
+                    const reDisabled = new RegExp(`data-acc="${key}" data-field="persona" disabled`);
+                    const reBusySpan = new RegExp(`sw-persona-ctl is-busy[\\s\\S]*?data-acc="${key}" data-field="persona" disabled[\\s\\S]*?생성 중`);
+                    if (expectedLocked) {
+                        assert.match(gHtml, reDisabled, `global select for ${key} must be disabled`);
+                        assert.match(gHtml, reBusySpan, `global UI for ${key} must show 생성 중`);
+                        assert.match(iHtml, reDisabled, `individual select for ${key} must be disabled`);
+                        assert.match(iHtml, reBusySpan, `individual UI for ${key} must show 생성 중`);
+                    } else {
+                        assert.doesNotMatch(gHtml, reDisabled, `global select for ${key} must be enabled`);
+                        assert.doesNotMatch(iHtml, reDisabled, `individual select for ${key} must be enabled`);
+                        assert.doesNotMatch(iHtml, /생성 중/, `individual UI for ${key} must not show 생성 중`);
+                    }
+                };
+
+                let resolveSend = null;
+                let rejectSend = null;
+                let onSendCalled = null;
+                pl.api.ConnectionManagerRequestService = {
+                    sendRequest: async () => new Promise((res, rej) => {
+                        resolveSend = res;
+                        rejectSend = rej;
+                        onSendCalled?.();
+                    }),
+                };
+
+                // 1) 수동 생성 중 잠금 (전역·개별) + A 페르소나 변경 차단
+                const manualCalled = new Promise((r) => { onSendCalled = r; });
+                pl.toggleDraft('A');
+                await manualCalled;
+                assert.equal(pl.isAccountDrafting('A'), true);
+                assert.equal(pl.isAccountDrafting('B'), false);
+                assertLockedUI('A', true);
+                assertLockedUI('B', false);
+                const blockedSel = { type: 'select-one', tagName: 'SELECT', value: 'alice.png', dataset: { acc: 'A', field: 'persona' } };
+                await plChange(blockedSel);
+                assert.equal(pl.get().accounts.A.persona, 'june_1.png');
+                assert.equal(blockedSel.value, 'june_1.png');
+
+                // 2) A 생성 중 다른 계정 B 페르소나 및 A의 다른 설정(auto/autoReply/perDay) 정상 변경
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_2.png', dataset: { acc: 'B', field: 'persona' } });
+                assert.equal(pl.get().accounts.B.persona, 'june_2.png');
+                await plChange({ type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'A', field: 'auto' } });
+                assert.equal(pl.get().accounts.A.auto, false);
+                await plChange({ type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'A', field: 'autoReply' } });
+                assert.equal(pl.get().accounts.A.autoReply, false);
+                await plStep('A', 0.5);
+                assert.equal(pl.get().accounts.A.perDay, 2.5);
+
+                // 3) 취소 후 잠금 해제 및 변경 허용
+                pl.toggleDraft('A'); // abort
+                resolveSend?.({ content: '**Ajax Darkh** @king.ajax · 10:00\nCancelled post' });
+                await waitTick();
+                assert.equal(pl.isAccountDrafting('A'), false);
+                assertLockedUI('A', false);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_2.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'june_2.png');
+
+                // 4) 실패 후 잠금 해제 및 변경 허용
+                const failCalled = new Promise((r) => { onSendCalled = r; });
+                pl.toggleDraft('A');
+                await failCalled;
+                assertLockedUI('A', true);
+                rejectSend?.(new Error('network boom'));
+                await waitFor(() => !pl.isAccountDrafting('A'));
+                assertLockedUI('A', false);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'alice.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'alice.png');
+
+                // 5) 자동 생성(tick) 중 잠금 + 완료 후 해제
+                pl.get().accounts.A.auto = true;
+                pl.get().accounts.A.nextAt = 0;
+                const autoCalled = new Promise((r) => { onSendCalled = r; });
+                const tickDone = pl.tick();
+                await autoCalled;
+                assert.equal(pl.isAccountDrafting('A'), true);
+                assertLockedUI('A', true);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_1.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'alice.png');
+                resolveSend?.({ content: '**Ajax Darkh** @king.ajax · 10:05\nAuto post ok' });
+                await tickDone;
+                assert.equal(pl.isAccountDrafting('A'), false);
+                assertLockedUI('A', false);
+                assert.equal(pl.get().posts.filter((p) => p.text === 'Auto post ok').length, 1);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_1.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'june_1.png');
+
+                // 6) 다중 기기 예약(busyUntil) 잠금 + 만료된 예약 해제
+                pl.get().accounts.A.busyUntil = Date.now() + 60_000;
+                assert.equal(pl.isAccountDrafting('A'), true);
+                assertLockedUI('A', true);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_2.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'june_1.png');
+                pl.get().accounts.A.busyUntil = Date.now() - 1000;
+                assert.equal(pl.isAccountDrafting('A'), false);
+                assertLockedUI('A', false);
+                await plChange({ type: 'select-one', tagName: 'SELECT', value: 'june_2.png', dataset: { acc: 'A', field: 'persona' } });
+                assert.equal(pl.get().accounts.A.persona, 'june_2.png');
+                delete pl.get().accounts.A.busyUntil;
+
+                // 7) 생성 도중 서버 변경으로 페르소나가 달라진 경우 최종 게시 직전 폐기
+                pl.saveDb();
+                await pl.writeDb();
+                const postsBefore = pl.get().posts.length;
+                const raceCalled = new Promise((r) => { onSendCalled = r; });
+                const raceJob = { id: 'race-job', ctrl: new AbortController(), startedAt: Date.now() };
+                pl.drafting.set('A', raceJob);
+                await pl.reserve('A', raceJob);
+                const racePromise = pl.draft('A', true, raceJob);
+                await raceCalled;
+                pl.get().accounts.A.persona = 'alice.png'; // 서버 동기화로 변경된 상황 모사
+                resolveSend?.({ content: '**Ajax Darkh** @king.ajax · 10:10\nStale persona post' });
+                const raceRes = await racePromise;
+                pl.drafting.delete('A');
+                await pl.release('A', raceJob);
+                assert.equal(raceRes, null, 'draft must abort posting when persona changed mid-flight');
+                assert.equal(pl.get().posts.length, postsBefore, 'stale post must not be pushed');
+
+                console.log('PASS: Switter 1.3.3 persona lock while drafting (manual, auto, cancel, fail, busyUntil, expired, mid-flight persona mismatch)');
+            } finally {
+                pl.close();
+            }
+
+            // 1.3.3 성능 최적화: 설정 부분 갱신·접기/펼치기 부분 갱신·이미지 Observer·무변경 applyServer 차단
+            const origIO = globalThis.IntersectionObserver;
+            const origCreateElement = globalThis.document?.createElement;
+            const ioInstances = [];
+            class MockIO {
+                constructor(cb, opts) {
+                    this.cb = cb;
+                    this.opts = opts;
+                    this.observed = new Set();
+                    this.unobserved = [];
+                    this.disconnected = false;
+                    ioInstances.push(this);
+                }
+                observe(el) { this.observed.add(el); }
+                unobserve(el) { this.observed.delete(el); this.unobserved.push(el); }
+                disconnect() { this.disconnected = true; this.observed.clear(); }
+                trigger(targets) {
+                    this.cb(targets.map((target) => ({ isIntersecting: true, target })), this);
+                }
+            }
+            const makeClassList = (initial = '') => {
+                const set = new Set(String(initial).split(/\s+/).filter(Boolean));
+                return {
+                    add: (...cs) => cs.forEach((c) => set.add(c)),
+                    remove: (...cs) => cs.forEach((c) => set.delete(c)),
+                    contains: (c) => set.has(c),
+                    toggle: (c, force) => {
+                        const on = force === undefined ? !set.has(c) : !!force;
+                        if (on) set.add(c); else set.delete(c);
+                        return on;
+                    },
+                    toString: () => [...set].join(' '),
+                };
+            };
+            const makeMockEl = (tag, attrs = {}, ownerDocument = null) => {
+                const attrMap = new Map(Object.entries(attrs));
+                const ds = {};
+                for (const [k, v] of attrMap) {
+                    if (k.startsWith('data-')) {
+                        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                        ds[camel] = v;
+                    }
+                }
+                const el = {
+                    tagName: tag.toUpperCase(),
+                    dataset: ds,
+                    classList: makeClassList(attrMap.get('class') || ''),
+                    children: [],
+                    parent: null,
+                    textContent: '',
+                    disabled: attrMap.has('disabled'),
+                    checked: attrMap.has('checked'),
+                    value: attrMap.get('value') || '',
+                    scrollTop: 0,
+                    ownerDocument,
+                    isConnected: true,
+                    get className() { return this.classList.toString(); },
+                    set className(v) { this.classList = makeClassList(v); },
+                    get src() { return attrMap.get('src') || ''; },
+                    set src(v) { attrMap.set('src', String(v)); },
+                    getAttribute(name) { return attrMap.has(name) ? attrMap.get(name) : null; },
+                    setAttribute(name, v) { attrMap.set(name, String(v)); },
+                    appendChild(child) { child.parent = this; this.children.push(child); return child; },
+                    remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); },
+                    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+                    querySelectorAll(sel) {
+                        const out = [];
+                        const match = (n) => {
+                            if (sel === '.sw-settings-avatar' || sel === '.sw-settings-avatar[data-avatar-key]') return n.classList.contains('sw-settings-avatar') && (!sel.includes('[') || 'avatarKey' in n.dataset);
+                            if (sel === '.sw-per-day b') return n.tagName === 'B' && n.parent?.classList.contains('sw-per-day');
+                            if (sel === '.sw-per-day') return n.classList.contains('sw-per-day');
+                            if (sel === '.sw-persona-ctl') return n.classList.contains('sw-persona-ctl');
+                            if (sel === '.sw-persona-busy') return n.classList.contains('sw-persona-busy');
+                            if (sel === '.chev') return n.classList.contains('chev');
+                            if (sel === '[data-account-row]') return 'accountRow' in n.dataset;
+                            if (sel === 'input[data-field="auto"]') return n.tagName === 'INPUT' && n.dataset.field === 'auto';
+                            if (sel === 'input[data-field="autoReply"]') return n.tagName === 'INPUT' && n.dataset.field === 'autoReply';
+                            if (sel === 'input[data-field="storyRef"]') return n.tagName === 'INPUT' && n.dataset.field === 'storyRef';
+                            if (sel === 'select[data-field="persona"]') return n.tagName === 'SELECT' && n.dataset.field === 'persona';
+                            if (sel === 'select[data-field="lang"]') return n.tagName === 'SELECT' && n.dataset.field === 'lang';
+                            const mSecBody = sel.match(/^\[data-section-body="([^"]+)"\]$/);
+                            if (mSecBody) return n.dataset.sectionBody === mSecBody[1];
+                            const mSecVal = sel.match(/^\[data-section-val="([^"]+)"\]$/);
+                            if (mSecVal) return n.dataset.sectionVal === mSecVal[1];
+                            const mSecHdr = sel.match(/^\[data-act="sec-toggle"\]\[data-sec="([^"]+)"\]$/);
+                            if (mSecHdr) return n.dataset.act === 'sec-toggle' && n.dataset.sec === mSecHdr[1];
+                            return false;
+                        };
+                        const walk = (node) => {
+                            for (const c of node.children) {
+                                if (match(c)) out.push(c);
+                                walk(c);
+                            }
+                        };
+                        walk(this);
+                        return out;
+                    },
+                };
+                return el;
+            };
+            const parseAttrs = (str) => {
+                const attrs = {};
+                const re = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+                let m;
+                while ((m = re.exec(str))) attrs[m[1]] = m[2] ?? '';
+                return attrs;
+            };
+            const buildSectionDom = (section, html, doc) => {
+                const body = makeMockEl('div', { 'data-section-body': section }, doc);
+                const rowRe = /data-account-row="([^"]+)"[^>]*>([\s\S]*?)(?=<div class="sw-cell subcell|<label class="sw-cell subcell|$)/g;
+                let rm;
+                while ((rm = rowRe.exec(html))) {
+                    const key = rm[1];
+                    const chunk = rm[0];
+                    const row = makeMockEl('div', { 'data-account-row': key, 'data-section': section }, doc);
+                    const imgM = chunk.match(/<img\s+([^>]+)>/);
+                    if (imgM) row.appendChild(makeMockEl('img', parseAttrs(imgM[1]), doc));
+                    const inpRe = /<input\s+([^>]+)>/g;
+                    let im;
+                    while ((im = inpRe.exec(chunk))) row.appendChild(makeMockEl('input', parseAttrs(im[1]), doc));
+                    const ctlM = chunk.match(/<span class="sw-persona-ctl([^"]*)">([\s\S]*?)<\/span>/);
+                    if (ctlM) {
+                        const ctl = makeMockEl('span', { class: 'sw-persona-ctl' + ctlM[1] }, doc);
+                        const selM = ctlM[2].match(/<select\s+([^>]+)>/);
+                        if (selM) ctl.appendChild(makeMockEl('select', parseAttrs(selM[1]), doc));
+                        if (ctlM[2].includes('sw-persona-busy')) {
+                            const b = makeMockEl('small', { class: 'sw-persona-busy' }, doc);
+                            b.textContent = '생성 중';
+                            ctl.appendChild(b);
+                        }
+                        row.appendChild(ctl);
+                    } else {
+                        const selM = chunk.match(/<select\s+([^>]+)>/);
+                        if (selM) row.appendChild(makeMockEl('select', parseAttrs(selM[1]), doc));
+                    }
+                    const dayM = chunk.match(/<span class="sw-step sw-per-day([^"]*)">[\s\S]*?<b>([^<]*)<\/b>/);
+                    if (dayM) {
+                        const pd = makeMockEl('span', { class: 'sw-step sw-per-day' + dayM[1] }, doc);
+                        const b = makeMockEl('b', {}, doc);
+                        b.textContent = dayM[2];
+                        pd.appendChild(b);
+                        row.appendChild(pd);
+                    }
+                    body.appendChild(row);
+                }
+                return body;
+            };
+
+            const pf = client(new Map(), true, transport('perf133'));
+            try {
+                await pf.loadDb(true);
+                globalThis.IntersectionObserver = MockIO;
+                // 브라우저처럼 detached createElement() 호출 시 Illegal invocation 발생하도록 엄격 모사
+                pf.api.testDocument.createElement = function (tag) {
+                    if (this !== pf.api.testDocument) throw new TypeError('Illegal invocation');
+                    return makeMockEl(tag, {}, pf.api.testDocument);
+                };
+                pf.api.getThumbnailUrl = (t, f) => `/thumb/${t}/${f}.png`;
+                pf.api.saveSettingsDebounced = () => {};
+                pf.api.powerUserSettings = {
+                    personas: { 'p_a.png': 'Alice', 'p_b.png': 'Bob' },
+                    persona_descriptions: { 'p_a.png': { description: 'a', connections: [] }, 'p_b.png': { description: 'b', connections: [] } },
+                };
+
+                // 1) 30 / 100 / 200 / 300명 가상 계정: 접힌 상태에서 계정 행 0개, 이미지 0개
+                for (const count of [30, 100, 200, 300]) {
+                    pf.api.characters = Array.from({ length: count }, (_, i) => ({ avatar: `K${i}`, name: `Char ${i}`, description: '' }));
+                    pf.get().accounts = Object.fromEntries(pf.api.characters.map((c, i) => [c.avatar, { handle: `u${i}`, auto: true, autoReply: true, perDay: 1, storyRef: true, persona: '' }]));
+                    pf.setView({ stack: [{ t: 'settings' }], sheet: null, openSec: { autoChars: false, storyChars: false, personaLinks: false, accLangs: false, notify: false, prompt: false, adv: false } });
+                    const collapsed = pf.settingsPage();
+                    assert.equal((collapsed.match(/data-account-row="/g) || []).length, 0, `${count} accounts collapsed must render 0 rows`);
+                    assert.equal((collapsed.match(/sw-settings-avatar/g) || []).length, 0, `${count} accounts collapsed must render 0 avatars`);
+                }
+
+                // 2) 경량 DOM 패널에서 부분 갱신 검증 (100명 기준)
+                pf.api.characters = Array.from({ length: 100 }, (_, i) => ({ avatar: `K${i}`, name: `Char ${i}`, description: '' }));
+                pf.get().accounts = Object.fromEntries(pf.api.characters.map((c, i) => [c.avatar, { handle: `u${i}`, auto: true, autoReply: true, perDay: 0.5, storyRef: true, persona: 'p_a.png', lang: '' }]));
+                pf.get().accounts['K0'].avatar = undefined;
+                pf.settings().enabled = true;
+                pf.saveDb();
+                await pf.writeDb();
+
+                let fullPanelRenders = 0;
+                const doc = pf.api.testDocument;
+                const scrollEl = makeMockEl('div', { class: 'sw-scroll' }, doc);
+                scrollEl.scrollTop = 742;
+                const sectionBodies = {};
+                const sectionHeaders = {};
+                const sectionVals = {};
+                for (const sec of ['accLangs', 'autoChars', 'storyChars', 'personaLinks']) {
+                    const hdr = makeMockEl('div', { 'data-act': 'sec-toggle', 'data-sec': sec }, doc);
+                    hdr.appendChild(makeMockEl('span', { class: 'chev' }, doc));
+                    const val = makeMockEl('span', { 'data-section-val': sec }, doc);
+                    const body = makeMockEl('div', { 'data-section-body': sec }, doc);
+                    let htmlVal = '';
+                    Object.defineProperty(body, 'innerHTML', {
+                        get: () => htmlVal,
+                        set: (next) => {
+                            htmlVal = String(next || '');
+                            body.children = [];
+                            if (htmlVal) {
+                                const parsed = buildSectionDom(sec, htmlVal, doc);
+                                for (const ch of parsed.children) body.appendChild(ch);
+                            }
+                        },
+                    });
+                    sectionHeaders[sec] = hdr;
+                    sectionVals[sec] = val;
+                    sectionBodies[sec] = body;
+                }
+                const mockPanel = {
+                    hidden: false,
+                    classList: makeClassList(''),
+                    style: { setProperty() {}, removeProperty() {} },
+                    contains: () => true,
+                    setAttribute() {},
+                    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+                    querySelectorAll(sel) {
+                        if (sel === '.sw-page .sw-scroll') return [scrollEl];
+                        const mB = sel.match(/^\[data-section-body="([^"]+)"\]$/);
+                        if (mB) return sectionBodies[mB[1]] ? [sectionBodies[mB[1]]] : [];
+                        const mV = sel.match(/^\[data-section-val="([^"]+)"\]$/);
+                        if (mV) return sectionVals[mV[1]] ? [sectionVals[mV[1]]] : [];
+                        const mH = sel.match(/^\[data-act="sec-toggle"\]\[data-sec="([^"]+)"\]$/);
+                        if (mH) return sectionHeaders[mH[1]] ? [sectionHeaders[mH[1]]] : [];
+                        if (sel === 'textarea:focus,input:focus,select:focus') return [];
+                        return [];
+                    },
+                    get innerHTML() { return ''; },
+                    set innerHTML(_v) { fullPanelRenders++; },
+                };
+                pf.attach(mockPanel);
+                pf.setView({ stack: [{ t: 'settings' }], sheet: null, openSec: { autoChars: false, storyChars: false, personaLinks: false, accLangs: false, notify: false, prompt: false, adv: false } });
+                pf.patchAccountCounts();
+
+                // 접기/펼치기 부분 갱신 + Observer 동작 검증
+                assert.equal(pf.toggleAccountSection('autoChars'), true);
+                assert.equal(fullPanelRenders, 0, 'toggleAccountSection must not trigger full panel render');
+                assert.equal(sectionBodies.autoChars.children.length, 100);
+                assert.equal(sectionHeaders.autoChars.querySelector('.chev').classList.contains('open'), true);
+                assert.equal(ioInstances.length, 1);
+                const autoObs = ioInstances[0];
+                assert.equal(autoObs.observed.size, 100);
+                const k0Img = sectionBodies.autoChars.children[0].querySelector('.sw-settings-avatar');
+                const k1Img = sectionBodies.autoChars.children[1].querySelector('.sw-settings-avatar');
+                const k99Img = sectionBodies.autoChars.children[99].querySelector('.sw-settings-avatar');
+                assert.equal(k0Img.getAttribute('src'), null, 'observer mode must defer src until intersecting');
+                autoObs.trigger([k0Img, k1Img]);
+                assert.equal(k0Img.getAttribute('src'), '/thumb/avatar/K0.png');
+                assert.equal(k99Img.getAttribute('src'), null, 'far offscreen avatar must not load yet');
+                assert.equal(autoObs.observed.size, 98);
+
+                // 다른 목록 펼치기/접기 시 기존 열린 목록 이미지 DOM 유지 + 접힌 영역 unobserve
+                assert.equal(pf.toggleAccountSection('storyChars'), true);
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(sectionBodies.autoChars.children[1].querySelector('.sw-settings-avatar'), k1Img, 'existing avatar DOM must be preserved');
+                assert.equal(pf.toggleAccountSection('storyChars'), true); // 접기
+                assert.equal(sectionBodies.storyChars.children.length, 0);
+                assert.equal(autoObs.unobserved.length >= 102, true, 'closing section must unobserve its avatars');
+                assert.equal(sectionBodies.autoChars.children[1].querySelector('.sw-settings-avatar'), k1Img);
+
+                // 글 토글 / 댓글 토글 / 하루 글 수 (0.5→0, 0→0.5) 부분 갱신 + 스크롤 유지 + 포커스 유지 + 프사 DOM 유지
+                const focusedEl = { id: 'keep-me' };
+                const prevActive = doc.activeElement;
+                doc.activeElement = focusedEl;
+                await pf.onChange({ target: { type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'K0', field: 'auto' } } });
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(sectionVals.autoChars.textContent, '99/100명');
+                assert.equal(sectionBodies.autoChars.children[0].querySelector('.sw-per-day').classList.contains('is-off'), true);
+                assert.equal(scrollEl.scrollTop, 742);
+                assert.equal(doc.activeElement, focusedEl);
+                assert.equal(sectionBodies.autoChars.children[1].querySelector('.sw-settings-avatar'), k1Img);
+
+                await pf.onChange({ target: { type: 'checkbox', tagName: 'INPUT', checked: true, dataset: { acc: 'K0', field: 'auto' } } });
+                await pf.onChange({ target: { type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'K0', field: 'autoReply' } } });
+                assert.equal(sectionBodies.autoChars.children[0].querySelector('input[data-field="autoReply"]').checked, false);
+                assert.equal(fullPanelRenders, 0);
+
+                // 0.5 → 0 → 0.5 (활성 여부 변경) 및 2 → 2.5 (활성 여부 유지)
+                await pf.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: '-0.5', stepKey: 'K0' } }) }, preventDefault() {} });
+                assert.equal(pf.get().accounts.K0.perDay, 0);
+                assert.equal(sectionBodies.autoChars.children[0].querySelector('.sw-per-day b').textContent, '0');
+                assert.equal(sectionVals.autoChars.textContent, '99/100명');
+                await pf.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: '0.5', stepKey: 'K0' } }) }, preventDefault() {} });
+                assert.equal(pf.get().accounts.K0.perDay, 0.5);
+                assert.equal(sectionBodies.autoChars.children[0].querySelector('.sw-per-day b').textContent, '0.5');
+                assert.equal(sectionVals.autoChars.textContent, '100/100명');
+                for (let s = 0; s < 3; s++) await pf.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: '0.5', stepKey: 'K0' } }) }, preventDefault() {} });
+                assert.equal(pf.get().accounts.K0.perDay, 2);
+                await pf.onClick({ target: { closest: () => ({ disabled: false, dataset: { step: '0.5', stepKey: 'K0' } }) }, preventDefault() {} });
+                assert.equal(pf.get().accounts.K0.perDay, 2.5);
+                assert.equal(sectionBodies.autoChars.children[0].querySelector('.sw-per-day b').textContent, '2.5');
+                assert.equal(sectionVals.autoChars.textContent, '100/100명');
+                assert.equal(fullPanelRenders, 0);
+                doc.activeElement = prevActive;
+
+                // 본편 참고 부분 갱신
+                assert.equal(pf.toggleAccountSection('storyChars'), true);
+                await pf.onChange({ target: { type: 'checkbox', tagName: 'INPUT', checked: false, dataset: { acc: 'K0', field: 'storyRef' } } });
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(sectionVals.storyChars.textContent, '99/100명');
+                assert.equal(sectionBodies.storyChars.children[0].querySelector('input[data-field="storyRef"]').checked, false);
+
+                // 글 언어 부분 갱신
+                assert.equal(pf.toggleAccountSection('accLangs'), true);
+                await pf.onChange({ target: { type: 'select-one', tagName: 'SELECT', value: 'Korean', dataset: { acc: 'K0', field: 'lang' } } });
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(sectionVals.accLangs.textContent, '개별 1명');
+                assert.equal(sectionBodies.accLangs.children[0].querySelector('select[data-field="lang"]').value, 'Korean');
+
+                // 페르소나 부분 갱신 + 캐시 초기화 + 생성 잠금/해제 (동일 select/img 참조 유지)
+                assert.equal(pf.toggleAccountSection('personaLinks'), true);
+                const p0Sel = sectionBodies.personaLinks.children[0].querySelector('select[data-field="persona"]');
+                const p0Img = sectionBodies.personaLinks.children[0].querySelector('.sw-settings-avatar');
+                const p0Ctl = sectionBodies.personaLinks.children[0].querySelector('.sw-persona-ctl');
+                pf.pairNotes.set(pf.noteKey('K0', 'persona:p_a.png'), { text: 'OLD', at: Date.now() });
+                await pf.onChange({ target: { type: 'select-one', tagName: 'SELECT', value: 'p_b.png', dataset: { acc: 'K0', field: 'persona' } } });
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(pf.pairNotes.size, 0);
+                assert.equal(p0Sel.value, 'p_b.png');
+                assert.equal(sectionBodies.personaLinks.children[0].querySelector('.sw-settings-avatar'), p0Img);
+
+                const fakeJob = { id: 'lock-perf', ctrl: new AbortController() };
+                pf.drafting.set('K0', fakeJob);
+                assert.equal(pf.patchGenerationLock('K0'), true);
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(p0Sel.disabled, true);
+                assert.equal(p0Ctl.classList.contains('is-busy'), true);
+                assert.equal(p0Ctl.querySelector('.sw-persona-busy')?.textContent, '생성 중');
+                pf.drafting.delete('K0');
+                assert.equal(pf.patchGenerationLock('K0'), true);
+                assert.equal(fullPanelRenders, 0);
+                assert.equal(p0Sel.disabled, false);
+                assert.equal(p0Ctl.classList.contains('is-busy'), false);
+                assert.equal(p0Ctl.querySelector('.sw-persona-busy'), null);
+                assert.equal(sectionBodies.personaLinks.children[0].querySelector('select[data-field="persona"]'), p0Sel);
+
+                // 60초 주기 작업: 설정 화면에서는 전체 render 0회, 만료된 busyUntil 잠금만 부분 해제
+                pf.get().accounts.K0.busyUntil = Date.now() + 60_000;
+                assert.equal(pf.patchGenerationLock('K0'), true);
+                assert.equal(p0Sel.disabled, true);
+                pf.get().accounts.K0.busyUntil = Date.now() - 1000;
+                const prevAutoVal = pf.settings().auto;
+                pf.settings().auto = false; // onPeriodicTick이 새 자동 생성은 시작하지 않도록
+                pf.onPeriodicTick();
+                pf.settings().auto = prevAutoVal;
+                delete pf.get().accounts.K0.busyUntil;
+                assert.equal(fullPanelRenders, 0, 'periodic tick on settings must not trigger full render');
+                assert.equal(p0Sel.disabled, false, 'expired busyUntil must be unlocked by periodic tick');
+                assert.equal(p0Ctl.querySelector('.sw-persona-busy'), null);
+                assert.equal(sectionBodies.personaLinks.children[0].querySelector('.sw-settings-avatar'), p0Img);
+
+                // 잠금 UI 갱신 예외가 발생해도 tick()의 finally가 drafting 상태를 반드시 정리
+                const origQs = sectionBodies.personaLinks.children[0].querySelector;
+                sectionBodies.personaLinks.children[0].querySelector = () => { throw new Error('UI boom'); };
+                const savedK0Next = pf.get().accounts.K0.nextAt;
+                for (const a of Object.values(pf.get().accounts)) a.nextAt = Date.now() + 86400_000;
+                pf.get().accounts.K0.nextAt = 0;
+                pf.settings().activeStart = 0;
+                pf.settings().activeEnd = 24;
+                pf.settings().timeMode = 'me';
+                pf.settings().auto = true;
+                pf.settings().profile = 'p1';
+                pf.api.extensionSettings.connectionManager = { profiles: [{ id: 'p1', name: 'mock' }], selectedProfile: 'p1' };
+                pf.api.ConnectionManagerRequestService = { sendRequest: async () => { throw new Error('stop'); } };
+                await pf.tick();
+                sectionBodies.personaLinks.children[0].querySelector = origQs;
+                pf.get().accounts.K0.nextAt = savedK0Next;
+                assert.equal(pf.drafting.size, 0, 'UI error during lock update must not leave drafting stuck');
+                fullPanelRenders = 0;
+
+                // 저장 완료(writeDb → applyServer) 무변경 시 전체 render 0회
+                await pf.writeDb();
+                assert.equal(fullPanelRenders, 0, 'no-op writeDb/applyServer must not trigger full panel render');
+
+                // 다른 기기 원격 변경 시 정상 반영
+                const remoteCopy = JSON.parse(JSON.stringify(pf.get()));
+                remoteCopy.accounts.K1.perDay = 4;
+                pf.applyServer(remoteCopy);
+                assert.equal(pf.get().accounts.K1.perDay, 4);
+                assert.equal(fullPanelRenders, 1, 'real remote change should trigger render once');
+
+                // closePanel / setEnabled(false) 시 Observer 정리 (누수 0)
+                pf.clearSettingsAvatarObserver();
+                assert.equal(ioInstances.every((io) => io.disconnected), true);
+                pf.closePanel();
+                assert.equal(ioInstances.every((io) => io.disconnected), true);
+                pf.setEnabled(false);
+                await pf.writeDb();
+                assert.equal(ioInstances.every((io) => io.disconnected), true);
+
+                // IntersectionObserver 미지원 환경 폴백
+                globalThis.IntersectionObserver = undefined;
+                const fbHtml = pf.settingsAvatar('K0', 26);
+                assert.match(fbHtml, /src="\/thumb\/avatar\/K0\.png"/);
+                assert.match(fbHtml, /loading="lazy"/);
+
+                console.log('PASS: Switter 1.3.3 settings perf (30-300 lazy, partial updates, 0 full renders, avatar DOM preservation, IO defer/cleanup/fallback, remote sync)');
+            } finally {
+                globalThis.IntersectionObserver = origIO;
+                if (origCreateElement) pf.api.testDocument.createElement = origCreateElement;
+                pf.clearSettingsAvatarObserver();
+                pf.close();
+            }
         }
     } finally {
         photos.close();
