@@ -408,6 +408,8 @@
 .sw-persona-ctl { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: none; max-width: 100%; }
 .sw-persona-ctl.is-busy select:disabled { opacity: .5; cursor: default; }
 .sw-persona-busy { font-size: var(--sw-font-meta); line-height: 1.2; color: var(--sub); }
+#switter-panel .sw-persona-check { border: none; background: transparent; padding: 1px 4px; margin: 0; font-size: var(--sw-font-meta); line-height: 1.2; color: var(--accent); cursor: pointer; }
+#switter-panel .sw-persona-check:disabled { opacity: .45; cursor: default; }
 .sw-sec-body:empty { display: none; }
 .sw-sec-body > .sw-cell:first-child::before,
 .sw-sec-body + .sw-cell::before { content: ""; position: absolute; top: 0; left: 52px; right: 0; height: .5px; background: var(--line); }

@@ -113,7 +113,7 @@ function client(data = new Map(), accept = true, backend = transport(), userAvat
             buildPostIndex, withRenderLookups, postIndex, threadTree, activeKey, toggleLike, toggleSave, isLikedBy, isSavedBy, actsHtml, avatarUrl,
             rollAutoLikes, visibleLikedBy, likedByRow, postRow, pickPostLengthPlan, pickPostMaxChars, postWithQuoteText, inActiveHours, scheduleAtActive,
             recentStoryForPersona, collectCharacterStory, resolveCharacterStory, recentStoryBrief, storyRoom, storyMetaOf, calcStoryChance, buildStoryRefs, buildStoryRanges, buildStoryPromptBlock, planStoryByTokens, excerptStoryLineToTokens, estimateStoryTokens, getStoryTokenLimit, rememberPostStory, splitPostNote, pairContext, pairNotes, noteKey, filterMessagesForPersona, cleanStoryMessage, excerptStoryMessage, distributeStoryMsgs, checkNotes, accountHours, validHour, tick,
-            connectedPersona, connectedPersonas, hasAmbiguousPersonas, clearStoryCaches, parseChatDate,
+            connectedPersona, connectedPersonas, hasAmbiguousPersonas, getPersonaResolution, resolvePersonaForGeneration, formatPersonaResolution, checkPersonaForAccount, invalidateCharacterPersona, onMainChatChanged, clearPairNotesFor, inspectRoomMessages, clearStoryCaches, parseChatDate,
             swBlock, swReference, swRefBlock, swCheckGeneratedText, stripExtTags, generateRawIsolated, setMainBusy, waitMainIdle, withInject, peopleBlock, swExampleBlock, readTr, confirmedGenderOf, DEFAULT_TR_PROMPT, renderTextWithMentions, formatMentionsPlain, resolveOutgoingMentions, searchMentionAccounts, extractMentionHandles, mentionsHandle, adjustPicksForEdit, syncMentionPicks, applySwitterFontSize, llm,
             pickInspirationMode, pickSwitterKeyword, pickRandomLoreEntry, selectPostInspiration, rememberInspiration, getEligibleRandomLore, loreForDetail, buildInspirationBlock, SW_TIME_RULE, FULL_TIME, SW_STORY_COMMON_RULE, SW_STORY_LATEST_RULE, SW_STORY_SECOND_RULE, SW_STORY_FREE_RULE, SW_STORY_REPLY_RULE, STORY_BLOCK_PREFIX, STORY_FRESH_POSTS, STORY_TOKEN_PRESETS, STORY_TOKENS_DEFAULT, STORY_FETCH_LIMIT, MASTER_PASSWORD, SW_LORE_RULE, SW_KEYWORD_INSPIRATION_RULE, SW_LORE_INSPIRATION_RULE, SW_RANDOM_LORE_MAX_CHARS,
             findPage, relsPage, profilePage, threadPage, sheetHtml, editSheet, sheetPage, resetRels, autoKnows, splitCard, voiceOf, lineType, directPost, directReply,
@@ -748,8 +748,8 @@ try {
     globalThis.fetch = async (u, opts) => {
         if (String(u) === '/api/chats/get') {
             const body = JSON.parse(opts.body);
-            if (body.avatar_url === 'A') return new Response(JSON.stringify([{ is_user: false, name: 'Alex Miller', mes: 'Coffee tonight?' }]), { status: 200 });
-            if (body.avatar_url === 'B') return new Response(JSON.stringify([{ is_user: true, name: 'Elizabeth Park', mes: 'Movie later!' }]), { status: 200 });
+            if (body.avatar_url === 'A') return new Response(JSON.stringify([{ chat_metadata: { persona: 'p1' } }, { is_user: false, name: 'Alex Miller', mes: 'Coffee tonight?' }]), { status: 200 });
+            if (body.avatar_url === 'B') return new Response(JSON.stringify([{ chat_metadata: { persona: 'p1' } }, { is_user: true, name: 'Elizabeth Park', mes: 'Movie later!' }]), { status: 200 });
             return new Response('', { status: 500 });
         }
         return origFetch(u, opts);
@@ -3181,7 +3181,7 @@ try {
             const [name, ...body] = x.trim().split(/\r?\n/);
             return { name, is_user: name !== firstSpeaker, mes: body.join('\n') };
         }) : Array.from({length:9}, (_,i) => ({ is_user:[1,3,5].includes(i), mes:'turn'+i+' '+String(i).repeat([3900,1200,10800,1100,5800,1100,5400,4200,4900][i]) }));
-        story10Msgs.splice(1, story10Msgs.length - 1, ...records.map((m,i) => ({...m, mes:'ROW_'+i+' '+m.mes})));
+        story10Msgs.splice(1, story10Msgs.length - 1, ...records.map((m,i) => ({...m, ...(m.is_user ? { force_avatar: '/thumbnail?type=persona&file=p1' } : {}), mes:'ROW_'+i+' '+m.mes})));
         v12.clearStoryCaches();
         const account = v12.get().accounts.A;
         const seen = new Set();
@@ -5047,6 +5047,449 @@ try {
                 if (origCreateElement) pf.api.testDocument.createElement = origCreateElement;
                 pf.clearSettingsAvatarObserver();
                 pf.close();
+            }
+
+            // 1.3.3 캐릭터별 페르소나 자동 연결: 섹션 5 인수 기준 14개 전체 검증
+            const ap = client(new Map(), true, transport('autoPersona133'), 'active_other.png');
+            const origFetchAP = globalThis.fetch;
+            try {
+                await ap.loadDb(true);
+                ap.api.name1 = 'Bella Active';
+                ap.api.powerUserSettings = {
+                    personas: {
+                        'june.png': 'June',
+                        'jun.png': 'Jun',
+                        'alice.png': 'Alice',
+                        'alice_2.png': 'Alice', // 동명이인 다른 ID
+                        'bella.png': 'Bella Active',
+                        'active_other.png': 'Bella Active',
+                    },
+                    persona_descriptions: {
+                        'june.png': { description: 'JUNE_DESC', connections: [] },
+                        'jun.png': { description: 'JUN_DESC', connections: [] },
+                        'alice.png': { description: 'ALICE_DESC', connections: [] },
+                        'alice_2.png': { description: 'ALICE2_DESC', connections: [] },
+                        'bella.png': { description: 'BELLA_DESC', connections: [] },
+                        'active_other.png': { description: 'ACTIVE_OTHER_DESC', connections: [] },
+                    },
+                };
+                ap.api.characters = [
+                    { avatar: 'Tom', name: 'Tom', description: 'Friend of {{user}}.' },
+                    { avatar: 'Xavier', name: 'Xavier', description: 'Friend of {{user}}.' },
+                    { avatar: 'Multi', name: 'Multi', description: 'Friend of {{user}}.' },
+                    { avatar: 'Edge', name: 'Edge', description: 'Friend of {{user}}.' },
+                    { avatar: 'OffChar', name: 'OffChar', description: 'Friend of {{user}}.' },
+                ];
+                ap.get().accounts = {
+                    Tom: { handle: 'tom', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: '', followedAt: 100 },
+                    Xavier: { handle: 'xavier', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: '', followedAt: 101 },
+                    Multi: { handle: 'multi', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: '', followedAt: 102 },
+                    Edge: { handle: 'edge', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: '', followedAt: 103 },
+                    OffChar: { handle: 'offchar', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: false, persona: '', followedAt: 104 },
+                    'persona:alice.png': { handle: 'alice_sns', kind: 'persona', personaId: 'alice.png', bio: 'alice bio', auto: false, autoReply: true, perDay: 1, storyRef: false, followedAt: 105 },
+                };
+                ap.get().posts = [];
+                ap.get().me = { name: 'Standalone Me', handle: 'me_only', bio: '', avatar: '' };
+                ap.get().offAt = 0;
+                ap.get().enabled = true;
+                ap.settings().enabled = true;
+                ap.settings().translate = false;
+                ap.settings().storyTokens = 4000;
+                ap.settings().profile = 'p1';
+                ap.api.extensionSettings.connectionManager = { profiles: [{ id: 'p1', name: 'mock' }], selectedProfile: 'p1' };
+                const apPrompts = [];
+                ap.api.ConnectionManagerRequestService = {
+                    sendRequest: async (_, messages) => {
+                        apPrompts.push(messages[1].content);
+                        return { content: '**Tom** @tom · 10:00\nPost text ok' };
+                    },
+                };
+                const roomDb = {};
+                const chatDb = {};
+                let chatListCalls = [];
+                let chatGetCalls = [];
+                let failListFor = new Set();
+                let chatGetHook = null;
+                globalThis.fetch = async (u, opts) => {
+                    if (String(u) === '/api/characters/chats') {
+                        const b = JSON.parse(opts.body);
+                        chatListCalls.push(b.avatar_url);
+                        if (failListFor.has(b.avatar_url)) return new Response('err', { status: 500 });
+                        return new Response(JSON.stringify(roomDb[b.avatar_url] || []), { status: 200 });
+                    }
+                    if (String(u) === '/api/chats/get') {
+                        const b = JSON.parse(opts.body);
+                        chatGetCalls.push(`${b.avatar_url}:${b.file_name}`);
+                        if (chatGetHook) return chatGetHook(b);
+                        return new Response(JSON.stringify(chatDb[`${b.avatar_url}:${b.file_name}`] || []), { status: 200 });
+                    }
+                    return origFetchAP(u, opts);
+                };
+                ap.attach({ hidden: true, contains: () => true, setAttribute: () => {}, querySelector: () => null, querySelectorAll: () => [] });
+                ap.setView({ stack: [{ t: 'settings' }], sheet: null, openSec: { autoChars: false, personaLinks: true, storyChars: false, accLangs: false, notify: false, prompt: false, adv: false } });
+
+                // 1) 직접 지정 June + 실리 연결 Jun + 최신 대화 Alice → June만 사용, June 방 없으면 본편 없이 생성
+                ap.api.powerUserSettings.persona_descriptions['jun.png'].connections = [{ type: 'character', id: 'Tom' }];
+                ap.get().accounts.Tom.persona = 'june.png';
+                roomDb.Tom = [{ file_id: 'r_alice', file_name: 'r_alice.jsonl', last_mes: '2026-12-20T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                chatDb['Tom:r_alice'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE_SECRET_1', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                    { is_user: false, name: 'Tom', mes: 'ALICE_REPLY_1' },
+                ];
+                apPrompts.length = 0; chatGetCalls.length = 0;
+                await ap.draft('Tom', true);
+                assert.match(apPrompts.at(-1), /Friend of June\./);
+                assert.match(apPrompts.at(-1), /JUNE_DESC/);
+                assert.doesNotMatch(apPrompts.at(-1), /ALICE_SECRET_1|JUN_DESC|Bella Active/);
+                assert.equal(chatGetCalls.length, 0, 'manual June must not read Alice room');
+                assert.match(ap.formatPersonaResolution('Tom', ap.getPersonaResolution('Tom'), { compact: true }).defaultLabel, /자동으로 되돌리기/);
+
+                // 2) 실리 단일 연결 Jun + 최신 대화 Alice → 자동 (Jun), Alice 본문 미포함
+                ap.get().accounts.Tom.persona = '';
+                ap.invalidateCharacterPersona('Tom');
+                const tomJun = ap.getPersonaResolution('Tom');
+                assert.equal(tomJun.personaId, 'jun.png');
+                assert.equal(tomJun.source, 'st_single');
+                assert.equal(ap.formatPersonaResolution('Tom', tomJun, { compact: true }).defaultLabel, '자동 (Jun)');
+                apPrompts.length = 0; chatGetCalls.length = 0;
+                await ap.draft('Tom', true);
+                assert.match(apPrompts.at(-1), /Friend of Jun\./);
+                assert.doesNotMatch(apPrompts.at(-1), /ALICE_SECRET_1|ALICE_DESC/);
+                assert.equal(chatGetCalls.length, 0);
+
+                // 3) 실리 복수 연결 + 현재 개인 방에 후보 명시 → 해당 후보 사용, 다른 캐릭터 활성 방 무시
+                ap.api.powerUserSettings.persona_descriptions['jun.png'].connections = [{ type: 'character', id: 'Multi' }];
+                ap.api.powerUserSettings.persona_descriptions['june.png'].connections = [{ type: 'character', id: 'Multi' }];
+                ap.api.characterId = 2; // Multi
+                ap.api.chatMetadata = { persona: 'june.png' };
+                ap.api.chatId = 'r_multi_curr';
+                ap.api.chat = [{ is_user: true, name: 'June', mes: 'hi' }];
+                assert.equal(ap.getPersonaResolution('Multi').personaId, 'june.png');
+                assert.equal(ap.getPersonaResolution('Multi').source, 'st_multi_chat');
+                ap.api.characterId = 0; // 다른 캐릭터(Tom)의 활성 방
+                ap.api.chatMetadata = { persona: 'jun.png' };
+                assert.equal(ap.getPersonaResolution('Multi').personaId, '');
+                assert.equal(ap.getPersonaResolution('Multi').status, 'unchecked');
+                delete ap.api.characterId; delete ap.api.chatMetadata; delete ap.api.chatId; delete ap.api.chat;
+
+                // 4) 실리 복수 연결 + 후보 밖 최신 대화(Alice) → 후보 안에서만 결정, 불가 시 선택 필요
+                ap.clearStoryCaches();
+                roomDb.Multi = [
+                    { file_id: 'r_m_alice', file_name: 'r_m_alice.jsonl', last_mes: '2026-12-21T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } },
+                    { file_id: 'r_m_june', file_name: 'r_m_june.jsonl', last_mes: '2026-12-20T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'june.png' } },
+                ];
+                chatDb['Multi:r_m_june'] = [
+                    { chat_metadata: { persona: 'june.png' } },
+                    { is_user: true, name: 'June', mes: 'JUNE_MULTI_MSG', force_avatar: '/thumbnail?type=persona&file=june.png' },
+                ];
+                const multiRes = (await ap.resolvePersonaForGeneration('Multi', { force: true })).resolution;
+                assert.equal(multiRes.personaId, 'june.png');
+                assert.equal(multiRes.source, 'st_multi_recent');
+                assert.equal(ap.formatPersonaResolution('Multi', multiRes, { compact: true }).defaultLabel, '자동 (June)');
+                roomDb.Multi = [{ file_id: 'r_m_alice', file_name: 'r_m_alice.jsonl', last_mes: '2026-12-21T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                const multiUnresolved = (await ap.resolvePersonaForGeneration('Multi', { force: true })).resolution;
+                assert.equal(multiUnresolved.personaId, '');
+                assert.equal(multiUnresolved.status, 'needs_selection');
+                assert.equal(ap.formatPersonaResolution('Multi', multiUnresolved, { compact: true }).defaultLabel, '선택 필요');
+
+                // 5) 연결 없음 + June 과거 방 + Alice 최신 방 → 활성 인물(Bella) 무관 최근 대화 (Alice)
+                ap.api.powerUserSettings.persona_descriptions['jun.png'].connections = [];
+                ap.api.powerUserSettings.persona_descriptions['june.png'].connections = [];
+                ap.clearStoryCaches();
+                roomDb.Tom = [
+                    { file_id: 'r_t_alice', file_name: 'r_t_alice.jsonl', last_mes: '2026-12-22T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } },
+                    { file_id: 'r_t_june', file_name: 'r_t_june.jsonl', last_mes: '2026-12-10T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'june.png' } },
+                ];
+                chatDb['Tom:r_t_alice'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE_LATEST_OK', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                ];
+                assert.equal(ap.getPersonaResolution('Tom').status, 'unchecked');
+                const tomRecent = (await ap.resolvePersonaForGeneration('Tom', { force: true })).resolution;
+                assert.equal(tomRecent.personaId, 'alice.png');
+                assert.equal(tomRecent.source, 'recent');
+                assert.equal(ap.formatPersonaResolution('Tom', tomRecent, { compact: true }).defaultLabel, '최근 대화 (Alice)');
+                assert.doesNotMatch(ap.settingsPage(), /현재 \(|현재 페르소나/);
+
+                // 6) 최신 방이 그리팅/시스템 메시지뿐 → 유효한 이전 대화 확인
+                ap.clearStoryCaches();
+                roomDb.Xavier = [
+                    { file_id: 'r_x_greet', file_name: 'r_x_greet.jsonl', last_mes: '2026-12-25T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'june.png' } },
+                    { file_id: 'r_x_valid', file_name: 'r_x_valid.jsonl', last_mes: '2026-12-24T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'jun.png' } },
+                ];
+                chatDb['Xavier:r_x_greet'] = [
+                    { chat_metadata: { persona: 'june.png' } },
+                    { is_user: false, name: 'Xavier', mes: 'First greeting only.' },
+                    { is_user: true, is_system: true, name: 'System', mes: 'System note.' },
+                ];
+                chatDb['Xavier:r_x_valid'] = [
+                    { chat_metadata: { persona: 'jun.png' } },
+                    { is_user: true, name: 'Jun', mes: 'JUN_REAL_MSG', force_avatar: '/thumbnail?type=persona&file=jun.png' },
+                ];
+                const xavRes = (await ap.resolvePersonaForGeneration('Xavier', { force: true })).resolution;
+                assert.equal(xavRes.personaId, 'jun.png');
+                assert.equal(xavRes.roomId, 'r_x_valid');
+
+                // 7) 직접 선택한 방보다 더 최신의 다른 방 존재 → 선택 범위 유지
+                ap.get().accounts.Xavier.storyRoomIds = ['r_x_old_june'];
+                roomDb.Xavier.unshift({ file_id: 'r_x_super_new', file_name: 'r_x_super_new.jsonl', last_mes: '2026-12-29T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } });
+                roomDb.Xavier.push({ file_id: 'r_x_old_june', file_name: 'r_x_old_june.jsonl', last_mes: '2026-12-01T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'june.png' } });
+                chatDb['Xavier:r_x_old_june'] = [
+                    { chat_metadata: { persona: 'june.png' } },
+                    { is_user: true, name: 'June', mes: 'JUNE_MANUAL_ROOM', force_avatar: '/thumbnail?type=persona&file=june.png' },
+                ];
+                ap.clearStoryCaches();
+                const xavManual = (await ap.resolvePersonaForGeneration('Xavier', { force: true })).resolution;
+                assert.equal(xavManual.personaId, 'june.png');
+                assert.equal(xavManual.roomId, 'r_x_old_june');
+                ap.get().accounts.Xavier.storyRoomIds = [];
+
+                // 8) 동명이인 다른 ID + 한 방 중간 상대 변경 + 메타/발화자 충돌 + 날짜 동률
+                const switched = ap.filterMessagesForPersona([
+                    { chat_metadata: { persona: '' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE1_ONLY', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                    { is_user: false, name: 'Edge', mes: 'REPLY_TO_ALICE1' },
+                    { is_user: true, name: 'Alice', mes: 'ALICE2_ONLY', force_avatar: '/thumbnail?type=persona&file=alice_2.png' },
+                    { is_user: false, name: 'Edge', mes: 'REPLY_TO_ALICE2' },
+                ], 'Edge', 'alice_2.png', 'Alice');
+                assert.equal(switched.personaId, 'alice_2.png');
+                assert.match(switched.join('\n'), /ALICE2_ONLY/);
+                assert.doesNotMatch(switched.join('\n'), /ALICE1_ONLY|REPLY_TO_ALICE1/);
+                assert.equal(ap.inspectRoomMessages([
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'June', mes: 'conflict', force_avatar: '/thumbnail?type=persona&file=june.png' },
+                ]).kind, 'conflict');
+                assert.equal(ap.filterMessagesForPersona([
+                    { chat_metadata: { persona: '' } },
+                    { is_user: true, name: 'Alice', mes: 'NO_ID_MSG' },
+                ], 'Edge', 'alice.png', 'Alice'), null, 'unidentified room must not match requested persona');
+                // 날짜 동률 & 서로 다른 ID → 선택 필요
+                ap.clearStoryCaches();
+                roomDb.Edge = [
+                    { file_id: 'tie_1', file_name: 'tie_1.jsonl', last_mes: '2026-12-20T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } },
+                    { file_id: 'tie_2', file_name: 'tie_2.jsonl', last_mes: '2026-12-20T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice_2.png' } },
+                ];
+                chatDb['Edge:tie_1'] = [{ chat_metadata: { persona: 'alice.png' } }, { is_user: true, name: 'Alice', mes: 'T1', force_avatar: '/thumbnail?type=persona&file=alice.png' }];
+                chatDb['Edge:tie_2'] = [{ chat_metadata: { persona: 'alice_2.png' } }, { is_user: true, name: 'Alice', mes: 'T2', force_avatar: '/thumbnail?type=persona&file=alice_2.png' }];
+                const edgeTie = (await ap.resolvePersonaForGeneration('Edge', { force: true })).resolution;
+                assert.equal(edgeTie.status, 'needs_selection');
+
+                // 9) 본편 꺼짐 / 토큰 0 / 빈 목록 / 통신 실패 → 상태 구분 & 꺼짐·0에서 조회 0회
+                chatListCalls.length = 0; chatGetCalls.length = 0;
+                assert.equal(ap.getPersonaResolution('OffChar').status, 'story_off');
+                await ap.resolvePersonaForGeneration('OffChar', { force: true });
+                assert.equal(chatListCalls.length, 0);
+                ap.get().accounts.OffChar.storyRef = true;
+                ap.get().accounts.OffChar.storyTokens = 0;
+                assert.equal(ap.getPersonaResolution('OffChar').status, 'story_off');
+                await ap.resolvePersonaForGeneration('OffChar', { force: true });
+                assert.equal(chatListCalls.length, 0);
+                ap.get().accounts.OffChar.storyTokens = 4000;
+                // 빈 목록 → unlinked
+                roomDb.OffChar = [];
+                assert.equal((await ap.resolvePersonaForGeneration('OffChar', { force: true })).resolution.status, 'unlinked');
+                // 통신 실패 → error (빈 목록 미캐시)
+                ap.clearStoryCaches();
+                failListFor.add('OffChar');
+                assert.equal((await ap.resolvePersonaForGeneration('OffChar', { force: true })).resolution.status, 'error');
+                failListFor.delete('OffChar');
+                assert.equal((await ap.resolvePersonaForGeneration('OffChar', { force: true })).resolution.status, 'unlinked');
+
+                // 10) 첫 자동 판정 중 직접 지정 변경 → 늦은 결과 폐기, 새 설정 보존
+                ap.clearStoryCaches();
+                let releaseRace = null;
+                roomDb.Edge = [{ file_id: 'r_race', file_name: 'r_race.jsonl', last_mes: '2026-12-20T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                chatGetHook = () => new Promise((res) => { releaseRace = () => res(new Response(JSON.stringify([{ chat_metadata: { persona: 'alice.png' } }, { is_user: true, name: 'Alice', mes: 'LATE', force_avatar: '/thumbnail?type=persona&file=alice.png' }]), { status: 200 })); });
+                const pRace = ap.resolvePersonaForGeneration('Edge', { force: true });
+                for (let i = 0; i < 20 && !releaseRace; i++) await new Promise((r) => setTimeout(r, 10));
+                ap.get().accounts.Edge.persona = 'june.png';
+                ap.invalidateCharacterPersona('Edge', { clearRelations: true });
+                releaseRace();
+                await pRace;
+                chatGetHook = null;
+                assert.equal(ap.get().accounts.Edge.persona, 'june.png');
+                assert.equal(ap.getPersonaResolution('Edge').personaId, 'june.png');
+                assert.equal(ap.getPersonaResolution('Edge').source, 'manual');
+
+                // 11) 관계 메모/답글: 동일 상대만, 미등록 SNS·수동 stranger 보호, tok=0 시 메모 미주입
+                ap.clearStoryCaches();
+                roomDb.Tom = [{ file_id: 'r_t_alice', file_name: 'r_t_alice.jsonl', last_mes: '2026-12-22T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                await ap.resolvePersonaForGeneration('Tom', { force: true });
+                ap.pairNotes.set(ap.noteKey('Tom', 'persona:alice.png'), { text: 'ALICE_PAIR_NOTE', at: Date.now() });
+                assert.equal(await ap.pairContext('Tom', 'persona:alice.png'), 'ALICE_PAIR_NOTE');
+                ap.setRelDir('Tom', 'persona:alice.png', 'stranger');
+                assert.equal(await ap.pairContext('Tom', 'persona:alice.png'), '');
+                ap.setRelDir('Tom', 'persona:alice.png', '');
+                ap.get().accounts.Tom.storyTokens = 0;
+                assert.equal(await ap.pairContext('Tom', 'persona:alice.png'), '', 'tok=0 must block cached note');
+                ap.get().accounts.Tom.storyTokens = 4000;
+                assert.equal(await ap.pairContext('Tom', 'persona:june.png'), ''); // 미등록 SNS 계정
+
+                // 12) 삭제된 직접 지정(연결 확인 필요) + 자동 복귀 + 재팔로우 재판정
+                ap.get().accounts.Edge.persona = 'deleted_id.png';
+                const missRes = ap.getPersonaResolution('Edge');
+                assert.equal(missRes.source, 'manual_missing');
+                assert.equal(missRes.personaId, '');
+                assert.equal(ap.formatPersonaResolution('Edge', missRes, { compact: true }).missingLabel, '연결 확인 필요');
+                ap.get().accounts.Edge.persona = '';
+                ap.invalidateCharacterPersona('Edge', { clearRelations: true });
+                assert.equal(ap.getPersonaResolution('Edge').status, 'unchecked');
+                ap.unfollow('Tom');
+                assert.equal(ap.getPersonaResolution('Tom').status, 'unchecked');
+
+                // 13) 300계정 설정 진입·펼치기·60초 주기 갱신 시 방 조회 0회
+                const savedCharsAP = ap.api.characters;
+                const savedAccsAP = ap.get().accounts;
+                ap.api.characters = Array.from({ length: 300 }, (_, i) => ({ avatar: `C300_${i}`, name: `Char ${i}`, description: '' }));
+                ap.get().accounts = Object.fromEntries(ap.api.characters.map((c, i) => [c.avatar, { handle: `h${i}`, auto: true, perDay: 1, storyRef: true, persona: '' }]));
+                chatListCalls.length = 0; chatGetCalls.length = 0;
+                ap.settingsPage();
+                ap.renderAccountSection('personaLinks');
+                ap.onPeriodicTick();
+                assert.equal(chatListCalls.length, 0, '300-account settings must not fetch chat list');
+                assert.equal(chatGetCalls.length, 0, '300-account settings must not fetch chat bodies');
+                ap.api.characters = savedCharsAP;
+                ap.get().accounts = savedAccsAP;
+
+                // 14) 한 계정 확인과 생성 동시 시작 → 동일 요청 공유(방 목록 1회), 추가 AI 호출 0회
+                ap.clearStoryCaches();
+                ap.get().accounts.Tom = { handle: 'tom', bio: 'hi', auto: true, autoReply: true, perDay: 2, storyRef: true, persona: '', followedAt: 999 };
+                chatListCalls.length = 0; chatGetCalls.length = 0; apPrompts.length = 0;
+                await Promise.all([
+                    ap.resolvePersonaForGeneration('Tom', { force: true }),
+                    ap.draft('Tom', true),
+                ]);
+                assert.equal(chatListCalls.filter((x) => x === 'Tom').length, 1, 'concurrent check and draft must share one room list request');
+                assert.equal(chatListCalls.filter((x) => x !== 'Tom').length, 0, 'must not probe other accounts');
+                assert.equal(apPrompts.length, 1, 'no extra AI call for persona resolution');
+
+                // 추가 회귀 1) 최신 방(12/23 Alice) 503 실패 + 과거 방(12/21 June) 정상 → 확인 실패, June 오연결 금지
+                ap.clearStoryCaches();
+                roomDb.Tom = [
+                    { file_id: 'r_fail_alice', file_name: 'r_fail_alice.jsonl', last_mes: '2026-12-23T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } },
+                    { file_id: 'r_ok_june', file_name: 'r_ok_june.jsonl', last_mes: '2026-12-21T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'june.png' } },
+                ];
+                chatDb['Tom:r_ok_june'] = [
+                    { chat_metadata: { persona: 'june.png' } },
+                    { is_user: true, name: 'June', mes: 'JUNE_OLD_SECRET', force_avatar: '/thumbnail?type=persona&file=june.png' },
+                ];
+                chatGetHook = (b) => {
+                    if (b.file_name === 'r_fail_alice') return new Response('err', { status: 503 });
+                    return new Response(JSON.stringify(chatDb[`${b.avatar_url}:${b.file_name}`] || []), { status: 200 });
+                };
+                apPrompts.length = 0; chatGetCalls.length = 0;
+                const failLatestRes = (await ap.resolvePersonaForGeneration('Tom')).resolution;
+                assert.equal(failLatestRes.status, 'error');
+                assert.equal(failLatestRes.personaId, '');
+                assert.equal(chatGetCalls.includes('Tom:r_ok_june'), false, 'must not fall through to older room when latest fails');
+                // 실패 상태는 getPersonaResolution에서 error로 표시되고 설정 진입 시 재요청 0회
+                chatListCalls.length = 0; chatGetCalls.length = 0;
+                assert.equal(ap.getPersonaResolution('Tom').status, 'error');
+                ap.settingsPage();
+                assert.equal(chatListCalls.length, 0);
+                assert.equal(chatGetCalls.length, 0);
+
+                // 추가 회귀 4) 서버 복구 후 force: false 일반 생성/판정에서 자동 재조회해 정상 연결
+                chatGetHook = null;
+                chatDb['Tom:r_fail_alice'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE_RECOVERED', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                ];
+                apPrompts.length = 0;
+                const recoveredRes = (await ap.resolvePersonaForGeneration('Tom', { force: false })).resolution;
+                assert.equal(recoveredRes.status, 'ok');
+                assert.equal(recoveredRes.personaId, 'alice.png');
+                await ap.draft('Tom', true);
+                assert.match(apPrompts.at(-1), /ALICE_RECOVERED/);
+                assert.doesNotMatch(apPrompts.at(-1), /JUNE_OLD_SECRET/);
+
+                // 추가 회귀 2) 동일 Alice의 최신 그리팅 전용 방 + 이전 실제 대화 방 → 실제 대화만 전달, 중복 fetch 없음
+                ap.clearStoryCaches();
+                roomDb.Tom = [
+                    { file_id: 'r_g_greet', file_name: 'r_g_greet.jsonl', last_mes: '2026-12-26T12:00:00Z', chat_items: 1, chat_metadata: { persona: 'alice.png' } },
+                    { file_id: 'r_g_real', file_name: 'r_g_real.jsonl', last_mes: '2026-12-25T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } },
+                ];
+                chatDb['Tom:r_g_greet'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: false, name: 'Tom', mes: 'GREETING_ONLY_TEXT' },
+                ];
+                chatDb['Tom:r_g_real'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE_REAL_CONVO', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                    { is_user: false, name: 'Tom', mes: 'TOM_REAL_REPLY' },
+                ];
+                apPrompts.length = 0; chatGetCalls.length = 0;
+                await ap.draft('Tom', true);
+                assert.equal(ap.getPersonaResolution('Tom').roomId, 'r_g_real');
+                assert.match(apPrompts.at(-1), /ALICE_REAL_CONVO/);
+                assert.doesNotMatch(apPrompts.at(-1), /GREETING_ONLY_TEXT/);
+                assert.equal(chatGetCalls.filter((x) => x === 'Tom:r_g_real').length, 1, 'must reuse prefetched room without duplicate fetch');
+
+                // 추가 회귀 3) Tom 생성 중 Xavier 채팅 이벤트 및 clearStoryCaches() → Tom 결과 폐기 안 됨 (단, Tom 직접 변경 시에는 폐기)
+                ap.clearStoryCaches();
+                roomDb.Tom = [{ file_id: 'r_keep', file_name: 'r_keep.jsonl', last_mes: '2026-12-27T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                chatDb['Tom:r_keep'] = [
+                    { chat_metadata: { persona: 'alice.png' } },
+                    { is_user: true, name: 'Alice', mes: 'ALICE_KEEP_MSG', force_avatar: '/thumbnail?type=persona&file=alice.png' },
+                ];
+                let releaseTomSend = null;
+                let tomSendReady = null;
+                ap.api.ConnectionManagerRequestService = {
+                    sendRequest: async (_, messages) => {
+                        if (!messages[0].content.includes('# Format')) return { content: '{"replies":[]}' };
+                        apPrompts.push(messages[1].content);
+                        return new Promise((res) => {
+                            releaseTomSend = res;
+                            tomSendReady?.();
+                        });
+                    },
+                };
+                const ready1 = new Promise((r) => { tomSendReady = r; });
+                const tomDraft1 = ap.draft('Tom', true);
+                await ready1;
+                ap.api.characterId = 1; // Xavier
+                ap.onMainChatChanged('msg');
+                ap.clearStoryCaches({ clearPersonas: false });
+                assert.equal(ap.getPersonaResolution('Tom').personaId, 'alice.png', 'Xavier msg must not clear Tom persona cache');
+                ap.clearStoryCaches(); // 강제 전체 초기화가 발생해도 unchecked 자체로는 게시 폐기 금지
+                releaseTomSend({ content: '**Tom** @tom · 10:00\nKept despite other chat' });
+                const keptPost = await tomDraft1;
+                assert.equal(keptPost?.text, 'Kept despite other chat');
+                delete ap.api.characterId;
+
+                // 반면 Tom 직접 지정 변경 시에는 기존처럼 폐기
+                const ready2 = new Promise((r) => { tomSendReady = r; });
+                const tomDraft2 = ap.draft('Tom', true);
+                await ready2;
+                ap.get().accounts.Tom.persona = 'june.png';
+                ap.invalidateCharacterPersona('Tom', { clearRelations: true });
+                releaseTomSend({ content: '**Tom** @tom · 10:05\nMust be dropped' });
+                const droppedPost = await tomDraft2;
+                assert.equal(droppedPost, null);
+                ap.get().accounts.Tom.persona = '';
+
+                // 추가 회귀 5) clearPairNotesFor가 JSON.stringify noteKey 형식을 정확히 삭제하고 다른 캐릭터 메모는 보존
+                ap.clearStoryCaches();
+                roomDb.Tom = [{ file_id: 'r_keep', file_name: 'r_keep.jsonl', last_mes: '2026-12-27T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                roomDb.Xavier = [{ file_id: 'r_x_n', file_name: 'r_x_n.jsonl', last_mes: '2026-12-27T12:00:00Z', chat_items: 2, chat_metadata: { persona: 'alice.png' } }];
+                chatDb['Xavier:r_x_n'] = [{ chat_metadata: { persona: 'alice.png' } }, { is_user: true, name: 'Alice', mes: 'XN', force_avatar: '/thumbnail?type=persona&file=alice.png' }];
+                await ap.resolvePersonaForGeneration('Tom', { force: true });
+                await ap.resolvePersonaForGeneration('Xavier', { force: true });
+                const tomNk = ap.noteKey('Tom', 'persona:alice.png');
+                const xavNk = ap.noteKey('Xavier', 'persona:alice.png');
+                assert(tomNk && xavNk && tomNk.startsWith('[') && xavNk.startsWith('['));
+                ap.pairNotes.set(tomNk, { text: 'TOM_NOTE', at: Date.now() });
+                ap.pairNotes.set(xavNk, { text: 'XAV_NOTE', at: Date.now() });
+                ap.clearPairNotesFor('Tom');
+                assert.equal(ap.pairNotes.has(tomNk), false, 'clearPairNotesFor must delete JSON-formatted noteKey for Tom');
+                assert.equal(ap.pairNotes.has(xavNk), true, 'clearPairNotesFor must keep Xavier note');
+
+                console.log('PASS: Switter 1.3.3 auto persona resolution (14 acceptance criteria, 0 extra requests, isolation, race safety)');
+            } finally {
+                globalThis.fetch = origFetchAP;
+                ap.clearStoryCaches();
+                ap.close();
             }
         }
     } finally {

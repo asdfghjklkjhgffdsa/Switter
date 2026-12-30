@@ -230,8 +230,14 @@ function applyServer(value, acknowledged = base) {
     };
     const beforeSig = JSON.stringify(current);
     const prevEnabled = settings().enabled;
+    const personaSigOf = (a) => (a ? JSON.stringify([a.persona || '', Array.isArray(a.storyRoomIds) ? a.storyRoomIds.map(normRoomId).filter(Boolean) : [], a.storyRef !== false, a.storyTokens ?? null, a.storyMsgs ?? null, a.followedAt ?? 0]) : '');
+    const changedPersonaKeys = [];
+    for (const k of new Set([...Object.keys(current.accounts || {}), ...Object.keys(updated.accounts || {})])) {
+        if (!isPersonaKey(k) && personaSigOf(current.accounts?.[k]) !== personaSigOf(updated.accounts?.[k])) changedPersonaKeys.push(k);
+    }
     const relChanged = relSigOf(db) !== relSigOf(updated);
     db = { ...updated, ntAt: db.ntAt };
+    for (const k of changedPersonaKeys) invalidateCharacterPersona(k, { clearRelations: true });
     if (relChanged) clearRelationCaches();
     if (db.enabled != null) settings().enabled = db.enabled;
     const enabledChanged = settings().enabled !== prevEnabled;
@@ -516,7 +522,14 @@ async function askJSON(system, user, len, temp, need, opts = {}) {
 }
 const validTz = (z) => { try { return !!z && !!new Intl.DateTimeFormat('en-US', { timeZone: String(z) }); } catch { return false; } };
 
-// ── 페르소나: 계정 설정에서 고른 것 → 단일/채팅방 기준 연결 페르소나 → (모호하면 자동 확정 금지) ──
+// ── 페르소나: 직접 지정 → 실리태번 연결 → 최근 본편 대화 → 미연결 (메모리 캐시 전용, 저장/동기화 안 함) ──
+const RECENT_PERSONA_TTL = 2 * 60_000;
+const MAX_AUTO_PROBE = 5;
+const recentPersonaCache = new Map();     // charKey → { condKey, personaId, source, status, roomId, checkedAt } (정상 판정 캐시 전용)
+const recentPersonaErrors = new Map();    // charKey → { condKey, source, checkedAt } (조회 실패 상태 전용)
+const recentPersonaInflight = new Map();  // `${charKey}|${condKey}` → Promise
+const personaResolveSeq = new Map();      // charKey → number
+const checkingPersona = new Set();        // charKey (행별 수동 확인 중)
 function connectedPersonas(key) {
     if (!key || key === 'me' || isPersonaKey(key)) return [];
     const pu = ctx().powerUserSettings || {};
@@ -536,25 +549,129 @@ function connectedPersona(key) {
     return '';
 }
 const hasAmbiguousPersonas = (key) => connectedPersonas(key).length > 1 && !connectedPersona(key);
+function isCharacterStoryActive(charKey) {
+    const a = db.accounts[charKey];
+    if (a && a.storyRef === false) return false;
+    return getStoryTokenLimit(a, settings()) > 0;
+}
+function personaConditionKey(charKey) {
+    const a = db.accounts[charKey];
+    const ch = charByKey(charKey);
+    const conns = connectedPersonas(charKey).slice().sort();
+    const connChat = conns.length > 1 ? connectedPersona(charKey) : '';
+    const rooms = Array.isArray(a?.storyRoomIds) ? a.storyRoomIds.map(normRoomId).filter(Boolean) : [];
+    return JSON.stringify([
+        charKey,
+        a?.followedAt ?? 0,
+        a?.persona || '',
+        conns,
+        connChat,
+        rooms,
+        isCharacterStoryActive(charKey) ? 1 : 0,
+        normRoomId(ch?.chat),
+    ]);
+}
+function clearPairNotesFor(charKey) {
+    if (!charKey) return;
+    const prefix = `${charKey}|`;
+    const suffix = `|${charKey}`;
+    for (const nk of [...pairNotes.keys()]) {
+        let match = false;
+        if (nk.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(nk);
+                if (Array.isArray(parsed) && (parsed[0] === charKey || parsed[1] === charKey)) match = true;
+            } catch { /* ignore */ }
+        } else if (nk.startsWith(prefix) || nk.endsWith(suffix)) {
+            match = true;
+        }
+        if (match) pairNotes.delete(nk);
+    }
+}
+function invalidateCharacterPersona(charKey, { clearRelations = false } = {}) {
+    if (!charKey || charKey === 'me' || isPersonaKey(charKey)) return;
+    recentPersonaCache.delete(charKey);
+    recentPersonaErrors.delete(charKey);
+    personaResolveSeq.set(charKey, (personaResolveSeq.get(charKey) || 0) + 1);
+    for (const ik of [...recentPersonaInflight.keys()]) {
+        if (ik.startsWith(`${charKey}|`)) recentPersonaInflight.delete(ik);
+    }
+    if (clearRelations) {
+        clearRelationCaches();
+        clearPairNotesFor(charKey);
+        for (const pk of followedPersonaKeys()) {
+            relVer.set(pairKey(charKey, pk), (relVer.get(pairKey(charKey, pk)) || 0) + 1);
+            purgeFutureReplies(charKey, pk);
+            purgeFutureReplies(pk, charKey);
+        }
+    }
+}
+function getPersonaResolution(key) {
+    const empty = { personaId: '', source: 'none', status: 'unlinked', roomId: '', checkedAt: 0 };
+    if (!key || key === 'me' || isPersonaKey(key)) return empty;
+    const pu = ctx().powerUserSettings || {};
+    const a = db.accounts[key];
+    const pick = String(a?.persona || '');
+    if (pick) {
+        if (pu.personas?.[pick]) return { personaId: pick, source: 'manual', status: 'ok', roomId: '', checkedAt: 0 };
+        return { personaId: '', source: 'manual_missing', status: 'missing', roomId: '', checkedAt: 0 };
+    }
+    const conns = connectedPersonas(key);
+    if (conns.length === 1) return { personaId: conns[0], source: 'st_single', status: 'ok', roomId: '', checkedAt: 0 };
+    const storyActive = isCharacterStoryActive(key);
+    const condKey = personaConditionKey(key);
+    if (conns.length > 1) {
+        const conn = connectedPersona(key);
+        if (conn) return { personaId: conn, source: 'st_multi_chat', status: 'ok', roomId: '', checkedAt: 0 };
+        if (!storyActive) return { personaId: '', source: 'st_multi', status: 'needs_selection', roomId: '', checkedAt: 0 };
+        const hit = recentPersonaCache.get(key);
+        if (hit && hit.condKey === condKey && Date.now() - hit.checkedAt < RECENT_PERSONA_TTL) {
+            if (hit.status === 'ok' && hit.personaId && conns.includes(hit.personaId) && pu.personas?.[hit.personaId]) {
+                return { personaId: hit.personaId, source: 'st_multi_recent', status: 'ok', roomId: hit.roomId || '', checkedAt: hit.checkedAt };
+            }
+            return { personaId: '', source: 'st_multi', status: 'needs_selection', roomId: '', checkedAt: hit.checkedAt };
+        }
+        const errHit = recentPersonaErrors.get(key);
+        if (errHit && errHit.condKey === condKey) {
+            return { personaId: '', source: errHit.source || 'st_multi', status: 'error', roomId: '', checkedAt: errHit.checkedAt };
+        }
+        return { personaId: '', source: 'st_multi', status: 'unchecked', roomId: '', checkedAt: 0 };
+    }
+    if (!storyActive) return { personaId: '', source: 'none', status: 'story_off', roomId: '', checkedAt: 0 };
+    const hit = recentPersonaCache.get(key);
+    if (hit && hit.condKey === condKey && Date.now() - hit.checkedAt < RECENT_PERSONA_TTL) {
+        if (hit.status === 'ok') {
+            if (hit.personaId && pu.personas?.[hit.personaId]) {
+                return { personaId: hit.personaId, source: 'recent', status: 'ok', roomId: hit.roomId || '', checkedAt: hit.checkedAt };
+            }
+            return { personaId: '', source: 'none', status: 'unchecked', roomId: '', checkedAt: 0 };
+        }
+        if (hit.status === 'needs_selection' || hit.status === 'unlinked') {
+            return { personaId: '', source: 'none', status: hit.status, roomId: '', checkedAt: hit.checkedAt };
+        }
+    }
+    const errHit = recentPersonaErrors.get(key);
+    if (errHit && errHit.condKey === condKey) {
+        return { personaId: '', source: errHit.source || 'none', status: 'error', roomId: '', checkedAt: errHit.checkedAt };
+    }
+    return { personaId: '', source: 'none', status: 'unchecked', roomId: '', checkedAt: 0 };
+}
 const linkedPersonaKey = (charKey) => {
     if (!charKey || charKey === 'me' || isPersonaKey(charKey)) return '';
     const pu = ctx().powerUserSettings || {};
-    const pick = db.accounts[charKey]?.persona;
-    const id = (pick && pu.personas?.[pick] ? pick : '') || connectedPersona(charKey);
+    const id = getPersonaResolution(charKey).personaId;
     return id && pu.personas?.[id] ? PERSONA_PREFIX + id : '';
 };
 const isLinkedPair = (a, b) => (!isPersonaKey(a) && isPersonaKey(b) && linkedPersonaKey(a) === b) || (isPersonaKey(a) && !isPersonaKey(b) && linkedPersonaKey(b) === a);
-function personaFor(key) {
+function personaFor(key, resolvedId = null) {
     const pu = ctx().powerUserSettings || {};
     if (isPersonaKey(key)) {
         const p = personaByKey(key);
         return p ? { avatar: p.personaId, name: p.name, desc: p.description } : { avatar: '', name: 'Persona', desc: '' };
     }
-    const pick = db.accounts[key]?.persona;
-    const avatar = (pick && pu.personas?.[pick] ? pick : '') || connectedPersona(key);
+    const avatar = resolvedId !== null ? String(resolvedId || '') : (getPersonaResolution(key).personaId || '');
     if (avatar && pu.personas?.[avatar]) return { avatar, name: pu.personas[avatar], desc: pu.persona_descriptions?.[avatar]?.description || '' };
-    const cur = user_avatar || '';
-    return { avatar: cur, name: ctx().name1 || 'User', desc: pu.persona_descriptions?.[cur]?.description || pu.persona_description || '' };
+    return { avatar: '', name: 'User', desc: '' };
 }
 function fill(text, ch, userName) {
     const u = userName ?? (ch ? personaFor(ch.avatar).name : meName());
@@ -1331,24 +1448,52 @@ function splitPostNote(raw) {
 async function pairContext(actor, partner) {
     if (!isLinkedPair(actor, partner) || relType(actor, partner) === 'stranger' || relType(partner, actor) === 'stranger') return '';
     const tok = getStoryTokenLimit(db.accounts[actor]);
+    if (tok <= 0) return '';
     const note = cachedNote(noteKey(actor, partner));
     if (note) {
-        if (tok > 0 && tok < 600 && estimateStoryTokens(note) > tok) {
+        if (tok < 600 && estimateStoryTokens(note) > tok) {
             const trimmed = await excerptStoryLineToTokens(note, tok, { estimated: true, count: async (s) => estimateStoryTokens(s) });
             return trimmed.text && estimateStoryTokens(trimmed.text) <= tok ? trimmed.text : '';
         }
         return note;
     }
-    if (tok <= 0) return '';
     const cap = Math.min(1600, Math.max(80, tok * 3));
-    const brief = await recentStoryBrief(actor, 2, cap, partner).catch(() => '');
+    const brief = await recentStoryBrief(actor, 2, cap, partner, { allowProbe: false }).catch(() => '');
     if (brief && estimateStoryTokens(brief) > tok) {
         const trimmed = await excerptStoryLineToTokens(brief, tok, { estimated: true, count: async (s) => estimateStoryTokens(s) });
         return trimmed.text && estimateStoryTokens(trimmed.text) <= tok ? trimmed.text : '';
     }
     return brief;
 }
-function clearStoryCaches() { storyRevision++; pairNotes.clear(); storyCache.clear(); roomListCache.clear(); tokenCache.clear(); }
+function clearStoryCaches({ clearPersonas = true } = {}) {
+    storyRevision++;
+    pairNotes.clear();
+    storyCache.clear();
+    roomListCache.clear();
+    tokenCache.clear();
+    if (clearPersonas) {
+        recentPersonaCache.clear();
+        recentPersonaErrors.clear();
+        recentPersonaInflight.clear();
+    }
+}
+function onMainChatChanged(kind = 'msg') {
+    const c = ctx();
+    const activeCharKey = c.characterId !== undefined && !c.groupId ? (c.characters?.[c.characterId]?.avatar || '') : '';
+    if (kind === 'msg' && activeCharKey) {
+        storyRevision++;
+        roomListCache.delete(activeCharKey);
+        const prefix = `${activeCharKey}#`;
+        for (const sk of [...storyCache.keys()]) {
+            if (sk.startsWith(prefix)) storyCache.delete(sk);
+        }
+        clearPairNotesFor(activeCharKey);
+        invalidateCharacterPersona(activeCharKey);
+        return;
+    }
+    clearStoryCaches({ clearPersonas: false });
+    if (activeCharKey) invalidateCharacterPersona(activeCharKey);
+}
 const normRoomId = (v) => String(v || '').replace(/\.jsonl$/i, '').trim();
 function extractPersonaIdFromAvatar(v) {
     const s = String(v || '');
@@ -1552,13 +1697,12 @@ async function getStoryRoomList(ch, fresh = false) {
         }
     } catch { /* 구버전 실리 또는 오류 시 아래 fallback */ }
     const fid = normRoomId(ch.chat);
-    const entry = {
+    // 통신 실패는 빈 목록이나 확정 결과로 캐시하지 않아 수동 재확인을 바로 허용한다.
+    return {
         at: Date.now(),
         ok: false,
         rooms: fid ? [{ file_id: fid, file_name: ch.chat, last_mes: '', ts: 0, chat_items: 0, persona: '' }] : [],
     };
-    roomListCache.set(ch.avatar, entry);
-    return entry;
 }
 // 원글 후보만 순환한다. 캐시에는 선택 전의 방별 메시지를 두고 저장 파일에는 식별자와 횟수만 남긴다.
 const STORY_FRESH_POSTS = 2;
@@ -2274,24 +2418,50 @@ function excerptStoryMessage(cleaned, recent = false) {
     const tail = recent ? 1000 : 430;
     return `${cleaned.slice(0, head).trimEnd()} … ${cleaned.slice(-tail).trimStart()}`;
 }
-function detectRoomPersonaId(msgs) {
-    if (!Array.isArray(msgs) || !msgs.length) return '';
-    const meta = String(msgs[0]?.chat_metadata?.persona || '').trim();
-    if (meta) return meta;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-        const m = msgs[i];
-        if (m?.is_user && m.force_avatar) {
-            const pid = extractPersonaIdFromAvatar(m.force_avatar);
-            if (pid) return pid;
+function inspectRoomMessages(msgs, { roomMetaPersona = '', roomTs = 0 } = {}) {
+    if (!Array.isArray(msgs) || !msgs.length) return { kind: 'no_user_msg', personaId: '', roomTs, msgTs: 0 };
+    const metaPersona = String(msgs[0]?.chat_metadata?.persona || roomMetaPersona || '').trim();
+    const valid = [];
+    for (const m of msgs) {
+        if (!m || m.is_system || typeof m.mes !== 'string') continue;
+        const cleaned = cleanStoryMessage(m.mes);
+        if (cleaned) valid.push(m);
+    }
+    const userMsgs = valid.filter((m) => !!m.is_user);
+    if (!userMsgs.length) return { kind: 'no_user_msg', personaId: '', roomTs, msgTs: 0 };
+    let msgTs = 0;
+    for (const m of valid) {
+        const t = parseChatDate(m.send_date);
+        if (t > msgTs) msgTs = t;
+    }
+    const withPid = userMsgs.map((m, idx) => ({ idx, pid: extractPersonaIdFromAvatar(m.force_avatar) })).filter((u) => u.pid);
+    if (withPid.length) {
+        const distinct = new Set(withPid.map((u) => u.pid));
+        const last = withPid.at(-1);
+        if (metaPersona && metaPersona !== last.pid) {
+            return { kind: 'conflict', personaId: '', roomTs, msgTs };
         }
+        if (distinct.size > 1 && last.idx < userMsgs.length - 1) {
+            return { kind: 'conflict', personaId: '', roomTs, msgTs };
+        }
+        return { kind: 'identified', personaId: last.pid, roomTs, msgTs };
+    }
+    if (metaPersona) return { kind: 'identified', personaId: metaPersona, roomTs, msgTs };
+    return { kind: 'unidentified', personaId: '', roomTs, msgTs };
+}
+function detectRoomPersonaId(msgs, roomMetaPersona = '') {
+    const info = inspectRoomMessages(msgs, { roomMetaPersona });
+    if (info.kind === 'identified') return info.personaId;
+    if (info.kind === 'no_user_msg') {
+        const meta = String(msgs?.[0]?.chat_metadata?.persona || roomMetaPersona || '').trim();
+        return meta;
     }
     return '';
 }
-function filterMessagesForPersona(msgs, chName, targetPersonaId, fallbackUserName) {
+function filterMessagesForPersona(msgs, chName, targetPersonaId, fallbackUserName, { roomMetaPersona = '' } = {}) {
     if (!Array.isArray(msgs) || !msgs.length) return [];
-    const metaPersona = String(msgs[0]?.chat_metadata?.persona || '');
+    const metaPersona = String(msgs[0]?.chat_metadata?.persona || roomMetaPersona || '').trim();
     if (targetPersonaId && metaPersona && metaPersona !== targetPersonaId) return null;
-    const roomPersona = targetPersonaId || detectRoomPersonaId(msgs);
     const valid = [];
     for (const [index, m] of msgs.entries()) {
         if (!m || m.is_system || typeof m.mes !== 'string') continue;
@@ -2299,22 +2469,34 @@ function filterMessagesForPersona(msgs, chName, targetPersonaId, fallbackUserNam
         if (cleaned) valid.push({ is_user: m.is_user, name: m.name, force_avatar: m.force_avatar, source: [index, m.send_date], cleaned });
     }
     if (!valid.length) return [];
-    let selected = valid;
-    if (roomPersona) {
-        const userPids = valid.map((m, idx) => (m.is_user ? { idx, pid: extractPersonaIdFromAvatar(m.force_avatar) } : null)).filter(Boolean);
-        const withPid = userPids.filter((u) => u.pid);
+    const userPids = valid.map((m, idx) => (m.is_user ? { idx, pid: extractPersonaIdFromAvatar(m.force_avatar) } : null)).filter(Boolean);
+    const withPid = userPids.filter((u) => u.pid);
+    const lastWithPid = withPid.at(-1) || null;
+    const distinctPids = new Set(withPid.map((u) => u.pid));
+    if (metaPersona && lastWithPid && lastWithPid.pid !== metaPersona) return null;
+    const lastUserIdx = userPids.at(-1)?.idx ?? -1;
+    if (distinctPids.size > 1 && lastWithPid && lastWithPid.idx < lastUserIdx) return null;
+
+    let roomPersona = '';
+    if (withPid.length) roomPersona = lastWithPid.pid;
+    else if (metaPersona) roomPersona = metaPersona;
+
+    if (targetPersonaId) {
+        if (!roomPersona) return null;
         if (withPid.length) {
-            const lastBad = withPid.filter(u => u.pid !== roomPersona).at(-1);
+            const lastBad = withPid.filter((u) => u.pid !== targetPersonaId).at(-1);
             if (lastBad) {
                 // 다른 페르소나의 마지막 발화에 이어진 캐릭터 답변도 제외한다.
-                const resume = withPid.find(u => u.idx > lastBad.idx && u.pid === roomPersona);
+                const resume = withPid.find((u) => u.idx > lastBad.idx && u.pid === targetPersonaId);
                 if (!resume) return null;
-                selected = valid.slice(resume.idx);
+                valid.splice(0, resume.idx);
             }
+        } else if (roomPersona !== targetPersonaId) {
+            return null;
         }
     }
-    selected = selected.slice(-100);
-    const speaker = ctx().powerUserSettings?.personas?.[roomPersona] || fallbackUserName;
+    const selected = valid.slice(-100);
+    const speaker = (roomPersona && ctx().powerUserSettings?.personas?.[roomPersona]) || fallbackUserName || 'User';
     const lines = selected.map((m, idx) => {
         return `${m.is_user ? m.name || speaker : m.name || chName}: ${excerptStoryMessage(m.cleaned, idx >= selected.length - 4)}`;
     });
@@ -2325,30 +2507,30 @@ function filterMessagesForPersona(msgs, chName, targetPersonaId, fallbackUserNam
     lines.personaId = roomPersona;
     return lines;
 }
-async function fetchRoomLines(ch, roomId, targetPersonaId, fallbackUserName, manual = false) {
+async function fetchRoomRaw(ch, roomId) {
     const c = ctx();
     const id = normRoomId(roomId);
-    if (!id) return null;
+    if (!id) return { ok: false, msgs: null };
     const isCurrentChar = c.characterId !== undefined && c.characters?.[c.characterId]?.avatar === ch.avatar && !c.groupId;
     const currentId = isCurrentChar ? normRoomId(c.chatId || ch.chat) : '';
     if (isCurrentChar && currentId === id && Array.isArray(c.chat)) {
-        const metaPersona = String(c.chatMetadata?.persona || '');
-        if (targetPersonaId && !manual) {
-            if (metaPersona && metaPersona !== targetPersonaId) return null;
-            if (!metaPersona && user_avatar && user_avatar !== targetPersonaId) return null;
-        }
         const wrapped = c.chatMetadata ? [{ chat_metadata: c.chatMetadata }, ...c.chat] : c.chat;
-        return filterMessagesForPersona(wrapped, ch.name, targetPersonaId, fallbackUserName);
+        return { ok: true, msgs: wrapped };
     }
     try {
         const r = await fetch('/api/chats/get', {
             method: 'POST', headers: c.getRequestHeaders(), cache: 'no-cache',
             body: JSON.stringify({ ch_name: ch.name, file_name: id, avatar_url: ch.avatar }),
         });
-        if (!r.ok) return null;
+        if (!r.ok) return { ok: false, msgs: null };
         const msgs = await r.json();
-        return filterMessagesForPersona(msgs, ch.name, targetPersonaId, fallbackUserName);
-    } catch { return null; }
+        return { ok: Array.isArray(msgs), msgs: Array.isArray(msgs) ? msgs : null };
+    } catch { return { ok: false, msgs: null }; }
+}
+async function fetchRoomLines(ch, roomId, targetPersonaId, fallbackUserName, _manual = false, opts = {}) {
+    const raw = opts.raw || await fetchRoomRaw(ch, roomId);
+    if (!raw?.ok || !Array.isArray(raw.msgs)) return null;
+    return filterMessagesForPersona(raw.msgs, ch.name, targetPersonaId, fallbackUserName, { roomMetaPersona: opts.roomMetaPersona || '' });
 }
 function allocateByAvailability(total, lists) {
     const out = distributeStoryMsgs(total, lists.length);
@@ -2368,13 +2550,151 @@ function allocateByAvailability(total, lists) {
     }
     return out;
 }
-async function collectCharacterStory(charKey, limit, targetPersonaId = '', targetUserName = '', manualRoomIds = [], maxChars = 8000) {
+async function resolvePersonaForGeneration(key, { force = false, retryError = true, signal = null } = {}) {
+    const syncRes = getPersonaResolution(key);
+    const noPrefetch = new Map();
+    if (!key || key === 'me' || isPersonaKey(key)) return { resolution: syncRes, prefetchedRooms: noPrefetch };
+    if (syncRes.source === 'manual' || syncRes.source === 'manual_missing' || syncRes.source === 'st_single' || syncRes.source === 'st_multi_chat' || syncRes.status === 'story_off') {
+        return { resolution: syncRes, prefetchedRooms: noPrefetch };
+    }
+    if (!force && syncRes.status !== 'unchecked' && !(retryError && syncRes.status === 'error')) {
+        return { resolution: syncRes, prefetchedRooms: noPrefetch };
+    }
+    const ch = charByKey(key);
+    const a = db.accounts[key];
+    if (!ch) return { resolution: { personaId: '', source: 'none', status: 'unlinked', roomId: '', checkedAt: Date.now() }, prefetchedRooms: noPrefetch };
+    const condKey = personaConditionKey(key);
+    const inflightKey = `${key}|${condKey}`;
+    if (recentPersonaInflight.has(inflightKey)) return recentPersonaInflight.get(inflightKey);
+    const seq = (personaResolveSeq.get(key) || 0) + 1;
+    personaResolveSeq.set(key, seq);
+    const prevPid = recentPersonaCache.get(key)?.personaId || '';
+    const conns = connectedPersonas(key);
+    const allowedIds = conns.length > 1 ? new Set(conns) : null;
+    const manualRooms = Array.isArray(a?.storyRoomIds) ? a.storyRoomIds.map(normRoomId).filter(Boolean) : [];
+    const pu = ctx().powerUserSettings || {};
+
+    const work = (async () => {
+        const prefetchedRooms = new Map();
+        const isStale = () => (personaResolveSeq.get(key) || 0) !== seq || personaConditionKey(key) !== condKey;
+        const finish = (entry) => {
+            if (isStale()) return { resolution: getPersonaResolution(key), prefetchedRooms: new Map() };
+            const checkedAt = Date.now();
+            if (entry.status === 'error') {
+                recentPersonaCache.delete(key);
+                recentPersonaErrors.set(key, { condKey, source: entry.source, checkedAt });
+            } else {
+                recentPersonaErrors.delete(key);
+                recentPersonaCache.set(key, { ...entry, condKey, checkedAt });
+            }
+            if ((entry.status === 'ok' && entry.personaId !== prevPid && prevPid) || (entry.status !== 'ok' && prevPid)) {
+                clearRelationCaches();
+                clearPairNotesFor(key);
+                for (const pk of followedPersonaKeys()) {
+                    relVer.set(pairKey(key, pk), (relVer.get(pairKey(key, pk)) || 0) + 1);
+                    purgeFutureReplies(key, pk);
+                    purgeFutureReplies(pk, key);
+                }
+            }
+            return {
+                resolution: { personaId: entry.personaId || '', source: entry.source, status: entry.status, roomId: entry.roomId || '', checkedAt },
+                prefetchedRooms,
+            };
+        };
+        const listRes = await getStoryRoomList(ch, force);
+        if (signal?.aborted) throw new DOMException('취소했어요', 'AbortError');
+        if (isStale()) return { resolution: getPersonaResolution(key), prefetchedRooms: new Map() };
+        if (!listRes.ok) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'error', roomId: '' });
+        }
+        const rooms = listRes.rooms || [];
+        let candidates = [];
+        let hasMoreBeyondCap = false;
+        if (manualRooms.length) {
+            const roomMap = new Map(rooms.map((r) => [r.file_id, r]));
+            candidates = manualRooms.map((id) => roomMap.get(id)).filter(Boolean);
+            if (allowedIds) candidates = candidates.filter((r) => !r.persona || allowedIds.has(r.persona));
+        } else {
+            const eligible = allowedIds ? rooms.filter((r) => !r.persona || allowedIds.has(r.persona)) : rooms;
+            hasMoreBeyondCap = eligible.length > MAX_AUTO_PROBE;
+            candidates = eligible.slice(0, MAX_AUTO_PROBE);
+        }
+        if (!candidates.length) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: allowedIds ? 'needs_selection' : 'unlinked', roomId: '' });
+        }
+        const inspected = [];
+        let anyFetchFailed = false;
+        let maxFailedRoomTs = -1;
+        let hadUndatedFailure = false;
+        let stopRoomTs = -1;
+        for (let i = 0; i < candidates.length; i++) {
+            const r = candidates[i];
+            if (signal?.aborted) throw new DOMException('취소했어요', 'AbortError');
+            if (isStale()) return { resolution: getPersonaResolution(key), prefetchedRooms: new Map() };
+            if (stopRoomTs > 0 && r.ts < stopRoomTs) break;
+            const raw = await fetchRoomRaw(ch, r.file_id);
+            if (signal?.aborted) throw new DOMException('취소했어요', 'AbortError');
+            if (!raw.ok) {
+                anyFetchFailed = true;
+                if (r.ts > 0) maxFailedRoomTs = Math.max(maxFailedRoomTs, r.ts);
+                else hadUndatedFailure = true;
+                // 더 최신인 후보 조회 실패 시 과거 상대로 오연결하지 않고 확인 실패로 중단한다.
+                if (stopRoomTs < 0) return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'error', roomId: '' });
+                continue;
+            }
+            prefetchedRooms.set(r.file_id, raw);
+            const info = inspectRoomMessages(raw.msgs, { roomMetaPersona: r.persona, roomTs: r.ts });
+            if (info.kind === 'no_user_msg') continue;
+            if (info.kind === 'identified' && allowedIds && !allowedIds.has(info.personaId)) continue;
+            inspected.push({ roomId: r.file_id, ...info });
+            if (r.ts > 0 && stopRoomTs < 0) stopRoomTs = r.ts;
+        }
+        if (!inspected.length) {
+            if (anyFetchFailed) return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'error', roomId: '' });
+            if (hasMoreBeyondCap) return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'needs_selection', roomId: '' });
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: allowedIds ? 'needs_selection' : 'unlinked', roomId: '' });
+        }
+        const maxRoomTs = Math.max(...inspected.map((x) => x.roomTs || 0));
+        if (hadUndatedFailure || (maxFailedRoomTs > 0 && maxFailedRoomTs >= maxRoomTs)) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'error', roomId: '' });
+        }
+        const pool = maxRoomTs > 0 ? inspected.filter((x) => x.roomTs === maxRoomTs) : inspected;
+        const maxMsgTs = Math.max(...pool.map((x) => x.msgTs || 0));
+        const top = maxMsgTs > 0 ? pool.filter((x) => x.msgTs === maxMsgTs) : pool;
+        if (top.some((x) => x.kind !== 'identified' || !x.personaId)) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'needs_selection', roomId: '' });
+        }
+        const topIds = new Set(top.map((x) => x.personaId));
+        if (topIds.size !== 1) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'needs_selection', roomId: '' });
+        }
+        const winner = top[0];
+        if (!pu.personas?.[winner.personaId]) {
+            return finish({ personaId: '', source: allowedIds ? 'st_multi' : 'none', status: 'needs_selection', roomId: '' });
+        }
+        return finish({ personaId: winner.personaId, source: allowedIds ? 'st_multi_recent' : 'recent', status: 'ok', roomId: winner.roomId });
+    })();
+
+    recentPersonaInflight.set(inflightKey, work);
+    try {
+        return await work;
+    } finally {
+        if (recentPersonaInflight.get(inflightKey) === work) recentPersonaInflight.delete(inflightKey);
+    }
+}
+async function collectCharacterStory(charKey, limit, targetPersonaId = '', targetUserName = '', manualRoomIds = [], maxChars = 8000, optsOrPrefetch = null) {
+    const opts = optsOrPrefetch && typeof optsOrPrefetch.get === 'function'
+        ? { prefetchedRooms: optsOrPrefetch }
+        : (optsOrPrefetch || {});
+    const prefetchedRooms = opts.prefetchedRooms || null;
+    const preferredRoomId = normRoomId(opts.preferredRoomId || '');
+    const requireUserMsg = !!opts.requireUserMsg;
     const ch = charByKey(charKey);
     const n = Math.max(0, Math.min(100, Math.round(Number(limit) || 0)));
     if (!ch || n <= 0) return { text: '', roomCount: 0, msgCount: 0, missingRooms: [], usedPersonaId: '' };
     const manual = (Array.isArray(manualRoomIds) ? manualRoomIds : []).map(normRoomId).filter(Boolean);
     const fetchRevision = storyRevision;
-    const ck = `${charKey}#${targetPersonaId}#${manual.join(',')}#${n}#${normRoomId(ch.chat)}#${maxChars}`;
+    const ck = `${charKey}#${targetPersonaId}#${manual.join(',')}#${n}#${normRoomId(ch.chat)}#${maxChars}#${preferredRoomId}#${requireUserMsg ? 1 : 0}`;
     const c = ctx();
     const isCurrentChar = c.characterId !== undefined && c.characters?.[c.characterId]?.avatar === charKey && !c.groupId;
     if (!isCurrentChar) {
@@ -2382,7 +2702,8 @@ async function collectCharacterStory(charKey, limit, targetPersonaId = '', targe
         if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
     }
     const { ok, rooms } = await getStoryRoomList(ch);
-    const fallbackU = targetUserName || personaFor(charKey).name;
+    const roomMetaById = new Map(rooms.map((r) => [r.file_id, r.persona || '']));
+    const fallbackU = targetUserName || personaFor(charKey, targetPersonaId).name;
     let value = { text: '', roomCount: 0, msgCount: 0, missingRooms: [], usedPersonaId: '' };
     if (manual.length) {
         const roomSet = new Set(rooms.filter(r => !targetPersonaId || !r.persona || r.persona === targetPersonaId).map(r => r.file_id));
@@ -2390,8 +2711,13 @@ async function collectCharacterStory(charKey, limit, targetPersonaId = '', targe
         const missingRooms = ok ? manual.filter((id) => !roomSet.has(id)) : [];
         const fetched = [];
         for (const id of validIds) {
-            const lines = await fetchRoomLines(ch, id, targetPersonaId, fallbackU, true);
-            if (lines && lines.length) fetched.push({ id, lines, personaId: lines.personaId || targetPersonaId || '' });
+            const lines = await fetchRoomLines(ch, id, targetPersonaId, fallbackU, true, {
+                raw: prefetchedRooms?.get(id) || null,
+                roomMetaPersona: roomMetaById.get(id) || '',
+            });
+            if (lines && lines.length && lines.personaId && (!targetPersonaId || lines.personaId === targetPersonaId)) {
+                fetched.push({ id, lines, personaId: lines.personaId });
+            }
         }
         if (fetched.length) {
             const quotas = allocateByAvailability(n, fetched.map((f) => f.lines));
@@ -2404,23 +2730,34 @@ async function collectCharacterStory(charKey, limit, targetPersonaId = '', targe
                 return picked.length > 1 ? `[Chat: ${f.id}]\n${body}` : body;
             });
             const text = trimLinesToChars(blocks, maxChars).join('\n\n');
-            const usedPersonaId = picked.at(-1)?.personaId || targetPersonaId || '';
+            const usedPersonaId = picked.at(-1)?.personaId || '';
             const postRooms = picked.map(f => storyRoom(charKey, f.personaId, f.id, f.rows));
             value = { text, postRooms, roomCount: picked.length, msgCount: picked.reduce((s, f) => s + f.lines.length, 0), missingRooms, usedPersonaId };
         } else {
             value = { text: '', roomCount: 0, msgCount: 0, missingRooms, usedPersonaId: '' };
         }
     } else {
-        // 최신순을 유지하고, 메타데이터가 없는 방은 실제 메시지에서 확인한다.
+        // 최신순을 유지하고, 판정에서 확정한 방(preferredRoomId)이 있으면 중복 탐색 없이 그 방을 우선 사용한다.
         const eligible = rooms.filter(r => !targetPersonaId || !r.persona || r.persona === targetPersonaId);
-        const candidates = eligible.slice(0, 5);
-        const exact = targetPersonaId && eligible.find(r => r.persona === targetPersonaId);
-        if (exact && !candidates.includes(exact)) candidates.push(exact);
+        let candidates;
+        const preferred = preferredRoomId ? eligible.find((r) => r.file_id === preferredRoomId) : null;
+        if (preferred) {
+            candidates = [preferred];
+        } else {
+            candidates = eligible.slice(0, MAX_AUTO_PROBE);
+            const exact = targetPersonaId && eligible.find(r => r.persona === targetPersonaId);
+            if (exact && !candidates.includes(exact)) candidates.push(exact);
+        }
         for (const r of candidates) {
-            const lines = await fetchRoomLines(ch, r.file_id, targetPersonaId || r.persona, fallbackU, false);
-            if (lines === null || !lines.length) continue;
+            const lines = await fetchRoomLines(ch, r.file_id, targetPersonaId || r.persona, fallbackU, false, {
+                raw: prefetchedRooms?.get(r.file_id) || null,
+                roomMetaPersona: r.persona || '',
+            });
+            if (lines === null || !lines.length || !lines.personaId) continue;
+            if (targetPersonaId && lines.personaId !== targetPersonaId) continue;
+            if (requireUserMsg && !lines.rows?.some((row) => row.user)) continue;
             const trimmed = trimLinesToChars(lines.slice(-n), maxChars);
-            value = { text: trimmed.join('\n'), postRooms: [storyRoom(charKey, lines.personaId, r.file_id, lines.rows.slice(-n))], roomCount: 1, msgCount: trimmed.length, missingRooms: [], usedPersonaId: lines.personaId || targetPersonaId || '' };
+            value = { text: trimmed.join('\n'), postRooms: [storyRoom(charKey, lines.personaId, r.file_id, lines.rows.slice(-n))], roomCount: 1, msgCount: trimmed.length, missingRooms: [], usedPersonaId: lines.personaId };
             break;
         }
     }
@@ -2430,64 +2767,57 @@ async function collectCharacterStory(charKey, limit, targetPersonaId = '', targe
     }
     return value;
 }
-async function resolveCharacterStory(key, limitOverride = null, maxChars = 8000) {
-    const emptyRes = { text: '', roomCount: 0, msgCount: 0, missingRooms: [], usedPersonaId: '', persona: null };
+async function resolveCharacterStory(key, limitOverride = null, maxChars = 8000, opts = {}) {
+    const emptyRes = { text: '', roomCount: 0, msgCount: 0, missingRooms: [], usedPersonaId: '', persona: null, resolution: null };
     const ch = charByKey(key);
     if (!ch) return emptyRes;
     const acc = db.accounts[key];
+    if (acc && acc.storyRef === false) {
+        const res0 = opts.resolution || getPersonaResolution(key);
+        return { ...emptyRes, persona: personaFor(key, res0.personaId), resolution: res0 };
+    }
     const tokenLimit = getStoryTokenLimit(acc, settings());
-    if (tokenLimit <= 0) return { ...emptyRes, persona: personaFor(key) };
+    if (tokenLimit <= 0) {
+        const res0 = opts.resolution || getPersonaResolution(key);
+        return { ...emptyRes, persona: personaFor(key, res0.personaId), resolution: res0 };
+    }
     const n = limitOverride != null ? Math.min(STORY_FETCH_LIMIT, Math.max(0, Number(limitOverride) || 0)) : STORY_FETCH_LIMIT;
-    if (n <= 0) return { ...emptyRes, persona: personaFor(key) };
+    if (n <= 0) {
+        const res0 = opts.resolution || getPersonaResolution(key);
+        return { ...emptyRes, persona: personaFor(key, res0.personaId), resolution: res0 };
+    }
+    let resolution = opts.resolution || null;
+    let prefetchedRooms = opts.prefetchedRooms || null;
+    if (!resolution) {
+        if (opts.allowProbe === false) {
+            resolution = getPersonaResolution(key);
+        } else {
+            const bundle = await resolvePersonaForGeneration(key, { signal: opts.signal || null });
+            resolution = bundle.resolution;
+            prefetchedRooms = bundle.prefetchedRooms;
+        }
+    }
     const rooms = Array.isArray(acc?.storyRoomIds) ? acc.storyRoomIds : [];
-    const pf = personaFor(key);
-    const linkedKey = linkedPersonaKey(key);
-    const strictPid = linkedKey ? personaIdOf(linkedKey) : '';
-    if (strictPid) {
-        const res = await collectCharacterStory(key, n, strictPid, pf.name, rooms, maxChars);
-        return { ...res, persona: pf };
+    const pf = personaFor(key, resolution.personaId || '');
+    if (!resolution.personaId) {
+        return { ...emptyRes, persona: pf, resolution };
     }
-    if (hasAmbiguousPersonas(key)) {
-        const cur = user_avatar || '';
-        if (cur && connectedPersonas(key).includes(cur)) {
-            const pu = ctx().powerUserSettings || {};
-            const uname = pu.personas?.[cur] || pf.name;
-            const res = await collectCharacterStory(key, n, cur, uname, rooms, maxChars);
-            return { ...res, persona: { avatar: cur, name: uname, desc: pu.persona_descriptions?.[cur]?.description || '' } };
-        }
-        if (rooms.length) {
-            const res = await collectCharacterStory(key, n, '', pf.name, rooms, maxChars);
-            const upid = res.usedPersonaId || '';
-            const pu = ctx().powerUserSettings || {};
-            const resolvedP = upid && pu.personas?.[upid]
-                ? { avatar: upid, name: pu.personas[upid], desc: pu.persona_descriptions?.[upid]?.description || '' }
-                : pf;
-            return { ...res, persona: resolvedP };
-        }
-        return { ...emptyRes, persona: pf };
-    }
-    // 명시적 연결 페르소나가 없는 캐릭터: 현재 user_avatar 방을 먼저 찾고, 없으면 페르소나 제한 없이 최신 채팅방을 읽어 실제 대화 상대를 반영
-    if (pf.avatar) {
-        const first = await collectCharacterStory(key, n, pf.avatar, pf.name, rooms, maxChars);
-        if (first.text) return { ...first, persona: pf };
-    }
-    const fallback = await collectCharacterStory(key, n, '', pf.name, rooms, maxChars);
-    const upid = fallback.usedPersonaId || '';
-    const pu = ctx().powerUserSettings || {};
-    const resolvedP = upid && pu.personas?.[upid]
-        ? { avatar: upid, name: pu.personas[upid], desc: pu.persona_descriptions?.[upid]?.description || '' }
-        : pf;
-    return { ...fallback, persona: resolvedP };
+    const res = await collectCharacterStory(key, n, resolution.personaId, pf.name, rooms, maxChars, {
+        prefetchedRooms,
+        preferredRoomId: rooms.length ? '' : (resolution.roomId || ''),
+        requireUserMsg: !rooms.length,
+    });
+    return { ...res, persona: pf, resolution };
 }
-async function recentStoryBrief(key, maxMsgs = 6, maxChars = 1800, partner = '') {
+async function recentStoryBrief(key, maxMsgs = 6, maxChars = 1800, partner = '', { allowProbe = false } = {}) {
     if (!key || key === 'me' || !entityByKey(key)) return '';
     if (isPersonaKey(key)) {
         const got = await recentStoryForPersona(key, maxMsgs, maxChars, partner);
         if (!got.text) return '';
         return trimLinesToChars(got.text.split('\n'), maxChars).join('\n');
     }
-    const got = await resolveCharacterStory(key, maxMsgs, maxChars);
-    if (isPersonaKey(partner) && got.usedPersonaId && got.usedPersonaId !== personaIdOf(partner)) return '';
+    const got = await resolveCharacterStory(key, maxMsgs, maxChars, { allowProbe });
+    if (isPersonaKey(partner) && got.usedPersonaId !== personaIdOf(partner)) return '';
     return got.text || '';
 }
 function personaStoryCandidates(pKey) {
@@ -3346,6 +3676,7 @@ async function follow(key) {
         nextAt: Date.now() + rand(20, 120) * 60_000,
     };
     clearRelationCaches();
+    invalidateCharacterPersona(key);
     saveDb();
     await translateBio(key).catch(() => {});
     // 활동·답글 성향도 같이 정하고 끝냄 (팔로우 버튼이 그동안 돌아감)
@@ -3355,6 +3686,7 @@ async function follow(key) {
 // 팔로우 끊기: 고른 관계와 이미 보인 글은 남기고, 아직 안 보인(예약된) 글·답글은 지움
 function unfollow(key) {
     clearStoryCaches();
+    invalidateCharacterPersona(key);
     if (db.activeAccount === key) delete db.activeAccount;
     delete db.accounts[key];
     clearRelationCaches();
@@ -4057,14 +4389,26 @@ async function draft(key, force = false, job = null) {
     if (!ch || !a) throw new Error(isPersonaKey(key) ? '팔로우한 페르소나만 글을 쓸 수 있어요' : '팔로우한 캐릭터만 글을 쓸 수 있어요');
     if (job?.ctrl.signal.aborted) throw new DOMException('취소했어요', 'AbortError');
     const isP = isPersonaKey(key);
-    const startPersonaPick = isP ? '' : (a.persona || '');
-    const startPersonaId = isP ? '' : (personaFor(key).avatar || '');
-    let persona = isP ? null : personaFor(key);
+    const st = stamp(key);
+    const startAccountPick = isP ? '' : String(a.persona || '');
+    const startRoomsKey = isP ? '' : JSON.stringify((Array.isArray(a.storyRoomIds) ? a.storyRoomIds : []).map(normRoomId).filter(Boolean));
+    const startConnsKey = isP ? '' : JSON.stringify(connectedPersonas(key).slice().sort());
+    const startConnChat = isP ? '' : connectedPersona(key);
+    const startStoryActive = isP ? false : isCharacterStoryActive(key);
     const revision = storyRevision;
+    const resolvedBundle = isP ? null : await resolvePersonaForGeneration(key, { signal: job?.ctrl.signal });
+    if (job?.ctrl.signal.aborted) throw new DOMException('취소했어요', 'AbortError');
+    if (!still(key, st) || !isOn()) return null;
+    if (!isP && String(db.accounts[key]?.persona || '') !== startAccountPick) return null;
+    const resolvedRes = isP ? null : resolvedBundle.resolution;
+    const resolvedPid = isP ? '' : (resolvedRes?.personaId || '');
+    const persona = isP ? null : personaFor(key, resolvedPid);
     const storyInfo = isP
         ? await recentStoryForPersona(key)
-        : await resolveCharacterStory(key, null, 8000);
-    if (!isP && storyInfo.persona) persona = storyInfo.persona;
+        : await resolveCharacterStory(key, null, 8000, resolvedBundle);
+    if (job?.ctrl.signal.aborted) throw new DOMException('취소했어요', 'AbortError');
+    if (!still(key, st) || !isOn()) return null;
+    if (!isP && String(db.accounts[key]?.persona || '') !== startAccountPick) return null;
     const now0 = Date.now();
     const hasPostRooms = !!storyInfo.postRooms?.length;
     const meta = hasPostRooms ? storyMetaOf(storyInfo.postRooms) : { signature: '', lastStoryAt: 0, hasPast: false };
@@ -4087,8 +4431,8 @@ async function draft(key, force = false, job = null) {
     const useFreshStory = isFreshStory && hasStoryText;
     let postMode = hasStoryText ? (useFreshStory ? 'story_latest' : 'story_free') : 'free';
     const single = storyInfo.postRooms?.length === 1 ? storyInfo.postRooms[0] : null;
-    const partner = single ? (isP ? single.charKey : linkedPersonaKey(key)) : '';
-    const noteId = partner && single.persona === personaIdOf(isP ? key : partner) ? noteKey(key, partner) : '';
+    const partner = single ? (isP ? single.charKey : (resolvedPid && db.accounts[PERSONA_PREFIX + resolvedPid] ? PERSONA_PREFIX + resolvedPid : '')) : '';
+    const noteId = partner && single.persona && single.persona === personaIdOf(isP ? key : partner) ? noteKey(key, partner) : '';
     const previousNote = cachedNote(noteId);
     const card = cardParts(ch, U);
     const ownAll = db.posts.filter((p) => p.by === key && !p.parentId && p.text && p.at <= now0).sort((x, y) => x.at - y.at);
@@ -4097,7 +4441,6 @@ async function draft(key, force = false, job = null) {
     const ago = (t) => { const h = (now0 - t) / 3600_000; return h < 1 ? `${Math.max(1, Math.round(h * 60))}m ago` : h < 48 ? `${Math.round(h)}h ago` : `${Math.round(h / 24)}d ago`; };
     const display = (k) => who(k).name + (k === 'me' ? " — user's standalone SNS account" : '');
     const label = (k) => `@${who(k).handle}${k === key ? ' (you)' : knows(key, k) ? ` (${display(k)}, ${relLine(key, k)})` : ` (${display(k)}, stranger)`}`;
-    const st = stamp(key);
     const under = (id) => db.posts.filter((r) => r.rootId === id && r.parentId && r.at <= now0).sort((x, y) => x.at - y.at).slice(-6);
     const mineText = mine.map((p, i) => `#${i + 1} (${ago(p.at)}) ${postWithQuoteText(p).replace(/\n/g, ' / ')}${under(p.id).map((r) => `\n   ↳ ${label(r.by)}: ${r.text.replace(/\n/g, ' / ')}`).join('')}`).join('\n');
     const otherRoots = new Set(db.posts.filter(p => !p.parentId && p.by !== key).map(p => p.id));
@@ -4167,7 +4510,7 @@ async function draft(key, force = false, job = null) {
     ].filter(Boolean).join('\n\n');
     const userBlocks = [
         swRefBlock('character', card.rest || ch.name),
-        persona && (persona.desc || linkedPersonaKey(key) || storyInfo.usedPersonaId) && swRefBlock('persona', `${U} — the person ${ch.name} talks with in the main story\n${fill(persona.desc, ch, U).slice(0, 1200)}`),
+        persona && persona.avatar && swRefBlock('persona', `${U} — the person ${ch.name} talks with in the main story\n${fill(persona.desc, ch, U).slice(0, 1200)}`),
         peopleBlock(key, story),
         lore && swRefBlock('lore', lore),
         swRefBlock('account', `@${a.handle}${a.home ? ` · lives in ${a.home}` : ''}\nBio: ${a.bio || '(empty)'}`),
@@ -4180,7 +4523,24 @@ async function draft(key, force = false, job = null) {
         swExampleBlock(ch, U),
         swBlock('rules', rulesLines),
     ].filter(Boolean);
-    const personaStillSame = () => isP || ((db.accounts[key]?.persona || '') === startPersonaPick && (personaFor(key).avatar || '') === startPersonaId);
+    const personaStillSame = () => {
+        if (isP) return true;
+        const curA = db.accounts[key];
+        if (!curA) return false;
+        if (String(curA.persona || '') !== startAccountPick) return false;
+        const curRoomsKey = JSON.stringify((Array.isArray(curA.storyRoomIds) ? curA.storyRoomIds : []).map(normRoomId).filter(Boolean));
+        if (curRoomsKey !== startRoomsKey) return false;
+        if (JSON.stringify(connectedPersonas(key).slice().sort()) !== startConnsKey) return false;
+        if (connectedPersona(key) !== startConnChat) return false;
+        if (isCharacterStoryActive(key) !== startStoryActive) return false;
+        if (resolvedPid && !ctx().powerUserSettings?.personas?.[resolvedPid]) return false;
+        const curRes = getPersonaResolution(key);
+        // 단순 캐시 만료·다른 본편으로 인한 unchecked는 실제 상대 변경으로 취급하지 않는다.
+        if (curRes.status === 'unchecked') return true;
+        if ((curRes.personaId || '') !== resolvedPid) return false;
+        if (resolvedRes?.roomId && curRes.roomId && curRes.roomId !== resolvedRes.roomId) return false;
+        return true;
+    };
     const alive = () => still(key, st) && isOn() && personaStillSame() && (!job || (drafting.get(key) === job && db.accounts[key]?.job === job.id && !job.ctrl.signal.aborted));
     const genMetrics = { waitMs: 0, runMs: 0, retries: 0 };
     const trMetrics = { waitMs: 0, runMs: 0, retries: 0 };
@@ -4265,6 +4625,11 @@ async function draft(key, force = false, job = null) {
                 refs: plan ? buildStoryRefs(plan, { includePreview: !!settings().masterMode }) : [],
                 refsTotal: plan?.selected?.size || 0,
                 refsRange: plan ? buildStoryRanges(plan) : '',
+                ...(!isP && resolvedRes ? {
+                    personaSource: resolvedRes.source,
+                    personaStatus: resolvedRes.status,
+                    personaName: persona?.avatar ? persona.name : '',
+                } : {}),
             } : null;
             made.push({ id: uid(), by: key, text: body, ko: '', link: it.link.slice(0, 200), ...(it.place ? { place: it.place } : {}), ...(genInfo ? { genInfo } : {}), at: (t += 1000), likes: Math.round((a.followers || 100) * rand(0.01, 0.08)), ...(prev ? { threadId: threadOf(prev) } : {}) });
             acceptedBodies.push(body);
@@ -4413,7 +4778,7 @@ async function makeReplies(post) {
     const lore = async (k, scan) => (settings().lore && k !== 'me' ? await loreFor(entityByKey(k), scan, 800).catch(() => '') : '');
     const known = keys.filter((k) => knows(k, post.by)), strangers = keys.filter((k) => !known.includes(k));
     // 고친 글 프롬프트가 있으면 답글에도 ({{char}} = 글쓴이)
-    const custom = settings().postPrompt ? '\n\n' + settings().postPrompt.replace(/\{\{char\}\}/g, who(post.by).name).replace(/\{\{user\}\}/g, personaFor(post.by).name).replace(/\{\{handle\}\}/g, who(post.by).handle) : '';
+    const custom = settings().postPrompt ? '\n\n' + settings().postPrompt.replace(/\{\{char\}\}/g, who(post.by).name).replace(/\{\{user\}\}/g, post.by === 'me' ? meName() : personaFor(post.by).name).replace(/\{\{handle\}\}/g, who(post.by).handle) : '';
     const isAliveAccount = (k) => (k === 'me' || (!!db.accounts[k] && !!entityByKey(k))) && still(k, st[k] || stamp(k));
     const posterContexts = new Map();
     const self = async (k, how, scan) => {
@@ -5792,21 +6157,87 @@ function getPersonaOptions() {
     return Object.entries(pu.personas || {}).sort((x, y) => String(x[1]).localeCompare(String(y[1])));
 }
 const isAccountDrafting = (key) => drafting.has(key) || (db.accounts[key]?.busyUntil || 0) > Date.now();
-function personaLinkSelect(key, a, options = getPersonaOptions(), { compact = false } = {}) {
+function formatPersonaResolution(key, res = getPersonaResolution(key), { compact = false } = {}) {
     const pu = ctx().powerUserSettings || {};
-    const conn = connectedPersona(key);
-    const cur = a?.persona || '';
-    const ambig = !cur && hasAmbiguousPersonas(key);
-    const missingManual = !!(cur && !pu.personas?.[cur]);
-    const busy = isAccountDrafting(key);
-    const def = compact
-        ? (conn ? `자동 (${pu.personas?.[conn] || conn})` : ambig ? '선택 필요' : `현재 (${ctx().name1 || ''})`)
-        : (conn ? `연결된 페르소나 (${pu.personas?.[conn] || conn})` : ambig ? '직접 선택 필요 (복수 연결)' : `현재 페르소나 (${ctx().name1 || ''})`);
-    const missingOpt = missingManual
-        ? opt(cur, compact ? '연결 확인 필요' : `삭제된 페르소나 (${cur})`, cur)
+    const a = db.accounts[key];
+    const cur = String(a?.persona || '');
+    const pName = res.personaId ? (pu.personas?.[res.personaId] || res.personaId) : '';
+    const isChecking = checkingPersona.has(key);
+    let defaultLabel = '미연결';
+    if (cur) {
+        defaultLabel = '자동으로 되돌리기';
+    } else if (res.source === 'st_single' || res.source === 'st_multi_chat' || res.source === 'st_multi_recent') {
+        defaultLabel = `자동 (${pName})`;
+    } else if (res.source === 'recent' && res.status === 'ok') {
+        defaultLabel = `최근 대화 (${pName})`;
+    } else if (res.status === 'story_off') {
+        defaultLabel = compact ? '본편 참고 꺼짐' : '자동 (본편 참고 꺼짐)';
+    } else if (res.status === 'error') {
+        defaultLabel = compact ? '확인 실패' : '자동 (확인 실패)';
+    } else if (res.status === 'needs_selection') {
+        defaultLabel = '선택 필요';
+    } else if (res.status === 'unchecked') {
+        defaultLabel = compact ? '확인 전' : '자동 (확인 전)';
+    } else if (res.status === 'unlinked') {
+        defaultLabel = '미연결';
+    }
+    const missingLabel = res.source === 'manual_missing'
+        ? (compact ? '연결 확인 필요' : `연결 확인 필요 (${cur})`)
         : '';
-    const selectHtml = `<select data-acc="${esc(key)}" data-field="persona"${busy ? ' disabled' : ''}>${opt('', def, cur)}${missingOpt}${options.map(([av, n]) => opt(av, n, cur)).join('')}</select>`;
-    return `<span class="sw-persona-ctl${busy ? ' is-busy' : ''}">${selectHtml}${busy ? '<small class="sw-persona-busy">생성 중</small>' : ''}</span>`;
+    const busy = isAccountDrafting(key);
+    const showCheck = !cur && !busy && res.source !== 'st_single' && res.source !== 'st_multi_chat' && res.status !== 'story_off';
+    const checkLabel = isChecking ? '확인 중…' : (res.status === 'unchecked' ? '확인' : '다시 확인');
+
+    let footBase = '';
+    if (res.source === 'manual') footBase = `직접 지정한 페르소나(${pName})를 사용합니다.`;
+    else if (res.source === 'manual_missing') footBase = '지정한 페르소나를 찾을 수 없어 연결 확인이 필요합니다.';
+    else if (res.source === 'st_single') footBase = `실리태번에서 연결된 페르소나(${pName})를 사용합니다.`;
+    else if (res.source === 'st_multi_chat') footBase = `실리태번 복수 연결 중 현재 채팅방의 페르소나(${pName})를 사용합니다.`;
+    else if (res.source === 'st_multi_recent') footBase = `실리태번 복수 연결 후보 중 최근 대화한 페르소나(${pName})를 사용합니다.`;
+    else if (res.source === 'recent' && res.status === 'ok') footBase = `최근 본편 대화에서 확인한 페르소나(${pName})를 사용합니다.`;
+    else if (res.status === 'story_off') footBase = '본편 참고가 꺼져 있어 최근 대화를 찾지 않습니다.';
+    else if (res.status === 'error') footBase = '최근 대화를 확인하지 못했습니다. 다시 확인해 주세요.';
+    else if (res.status === 'needs_selection') footBase = res.source === 'st_multi'
+        ? '실리에서 여러 페르소나가 연결되어 있어 직접 선택해야 합니다.'
+        : '최근 대화 상대를 하나로 확정할 수 없어 직접 선택이 필요합니다.';
+    else if (res.status === 'unchecked') footBase = '최근 대화 상대를 아직 확인하지 않았습니다. 다음 생성 시 자동으로 확인합니다.';
+    else footBase = '연결된 페르소나와 최근 본편 대화가 없어 미연결 상태입니다.';
+
+    const lp = res.personaId && pu.personas?.[res.personaId] ? PERSONA_PREFIX + res.personaId : '';
+    const lpAcc = lp && db.accounts[lp];
+    const footLink = lpAcc
+        ? ` SNS 계정 @${esc(lpAcc.handle)} (${esc(who(lp).name)})에 연동 중입니다.`
+        : lp
+            ? ' 이 페르소나를 팔로우하면 SNS에서도 본편 상대로 연동됩니다.'
+            : '';
+    return { cur, res, defaultLabel, missingLabel, busy, showCheck, isChecking, checkLabel, foot: esc(footBase) + footLink };
+}
+function personaLinkSelect(key, a, options = getPersonaOptions(), { compact = false } = {}) {
+    const fmt = formatPersonaResolution(key, getPersonaResolution(key), { compact });
+    const missingOpt = fmt.missingLabel ? opt(fmt.cur, fmt.missingLabel, fmt.cur) : '';
+    const selectHtml = `<select data-acc="${esc(key)}" data-field="persona"${fmt.busy ? ' disabled' : ''}>${opt('', fmt.defaultLabel, fmt.cur)}${missingOpt}${options.map(([av, n]) => opt(av, n, fmt.cur)).join('')}</select>`;
+    const checkHtml = fmt.showCheck
+        ? `<button type="button" class="sw-persona-check" data-check-persona="${esc(key)}"${fmt.isChecking ? ' disabled' : ''}>${esc(fmt.checkLabel)}</button>`
+        : '';
+    return `<span class="sw-persona-ctl${fmt.busy ? ' is-busy' : ''}">${selectHtml}${checkHtml}${fmt.busy ? '<small class="sw-persona-busy">생성 중</small>' : ''}</span>`;
+}
+function checkPersonaForAccount(key) {
+    if (!key || isPersonaKey(key) || isAccountDrafting(key) || checkingPersona.has(key)) return Promise.resolve();
+    const res = getPersonaResolution(key);
+    if (res.source === 'manual' || res.source === 'manual_missing' || res.source === 'st_single' || res.source === 'st_multi_chat' || res.status === 'story_off') {
+        patchPersonaSelect(key);
+        return Promise.resolve();
+    }
+    checkingPersona.add(key);
+    patchPersonaSelect(key);
+    return resolvePersonaForGeneration(key, { force: true })
+        .catch(() => {})
+        .finally(() => {
+            checkingPersona.delete(key);
+            if (!patchPersonaSelect(key)) {
+                if (view.sheet?.t === 'edit' && view.sheet.key === key) render();
+            }
+        });
 }
 const ACCOUNT_SECTIONS = new Set(['accLangs', 'autoChars', 'storyChars', 'personaLinks']);
 const isSettingsVisible = () => !!(panel && !panel.hidden && top_().t === 'settings' && !view.sheet);
@@ -5870,7 +6301,7 @@ function renderAccountSection(section, lists = getSettingsAccountLists()) {
     if (section === 'personaLinks') {
         if (!charAccs.length) return '<div class="sw-cell subcell"><span class="sw-cl"><small>팔로우한 캐릭터 계정이 없습니다.</small></span></div>';
         const pOpts = getPersonaOptions();
-        return charAccs.map((k) => `<label class="sw-cell subcell sw-persona-row" data-account-row="${esc(k)}" data-section="personaLinks">${settingsAvatar(k, 26)}<span class="sw-cl"><span class="sw-lt">${esc(who(k).name)}</span><small>@${esc(who(k).handle)}</small></span>${personaLinkSelect(k, db.accounts[k], pOpts, { compact: true })}</label>`).join('');
+        return charAccs.map((k) => `<div class="sw-cell subcell sw-persona-row" data-account-row="${esc(k)}" data-section="personaLinks">${settingsAvatar(k, 26)}<span class="sw-cl"><span class="sw-lt">${esc(who(k).name)}</span><small>@${esc(who(k).handle)}</small></span>${personaLinkSelect(k, db.accounts[k], pOpts, { compact: true })}</div>`).join('');
     }
     return '';
 }
@@ -5909,30 +6340,62 @@ function patchPerDay(row, key, account) {
     return true;
 }
 function patchPersonaSelect(key) {
-    if (!isSettingsVisible()) return false;
-    if (!view.openSec?.personaLinks) return true;
     const a = db.accounts[key];
-    if (!a || isPersonaKey(key)) return true;
-    const row = findAccountRow('personaLinks', key);
+    if (!a || isPersonaKey(key)) return isSettingsVisible();
+    const isEditSheet = !!(panel && !panel.hidden && view.sheet?.t === 'edit' && view.sheet.key === key);
+    if (!isSettingsVisible() && !isEditSheet) return false;
+    if (isSettingsVisible() && !view.openSec?.personaLinks) return true;
+    const compact = !isEditSheet;
+    const row = isEditSheet
+        ? panel.querySelector(`[data-persona-row="${key}"]`) || panel.querySelector('.sw-persona-ctl')?.parent
+        : findAccountRow('personaLinks', key);
     if (!row) return false;
     const select = row.querySelector('select[data-field="persona"]');
     const ctl = row.querySelector('.sw-persona-ctl');
     if (!select || !ctl) return false;
-    const busy = isAccountDrafting(key);
-    const nextVal = a.persona || '';
-    if (select.value !== nextVal) select.value = nextVal;
-    select.disabled = busy;
-    ctl.classList.toggle('is-busy', busy);
+    const fmt = formatPersonaResolution(key, getPersonaResolution(key), { compact });
+    const doc = ctl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const activeEl = doc?.activeElement || null;
+    const isFocused = activeEl === select;
+    const firstOpt = select.options?.[0] || select.querySelector?.('option');
+    if (firstOpt && firstOpt.textContent !== fmt.defaultLabel) firstOpt.textContent = fmt.defaultLabel;
+    if (!isFocused && select.value !== fmt.cur) select.value = fmt.cur;
+    select.disabled = fmt.busy;
+    ctl.classList.toggle('is-busy', fmt.busy);
+    const oldCheck = ctl.querySelector('.sw-persona-check');
+    if (fmt.showCheck) {
+        if (oldCheck) {
+            oldCheck.textContent = fmt.checkLabel;
+            oldCheck.disabled = fmt.isChecking;
+        } else if (typeof doc?.createElement === 'function') {
+            const btn = doc.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sw-persona-check';
+            if (btn.setAttribute) btn.setAttribute('data-check-persona', key);
+            if (btn.dataset) btn.dataset.checkPersona = key;
+            btn.textContent = fmt.checkLabel;
+            btn.disabled = fmt.isChecking;
+            ctl.appendChild(btn);
+        }
+    } else if (oldCheck) {
+        oldCheck.remove();
+    }
     const badge = ctl.querySelector('.sw-persona-busy');
-    if (busy && !badge) {
-        const doc = ctl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (fmt.busy && !badge) {
         if (typeof doc?.createElement !== 'function') return false;
         const el = doc.createElement('small');
         el.className = 'sw-persona-busy';
         el.textContent = '생성 중';
         ctl.appendChild(el);
-    } else if (!busy && badge) {
+    } else if (!fmt.busy && badge) {
         badge.remove();
+    }
+    if (isEditSheet) {
+        const footEl = panel.querySelector(`[data-persona-foot="${key}"]`);
+        if (footEl) {
+            const storyOn = a.storyRef !== false;
+            footEl.innerHTML = fmt.foot + (storyOn ? ' 최근 대화부터 설정한 토큰 범위 내에서 원문 맥락을 보존해 참고해요.' : '');
+        }
     }
     return true;
 }
@@ -6105,7 +6568,7 @@ function settingsPage() {
                 + `<div class="sw-sec-body" data-section-body="storyChars">${open.storyChars ? renderAccountSection('storyChars', lists) : ''}</div>`
                 + `<div class="sw-cell link" data-act="sec-toggle" data-sec="personaLinks">${sq('people', '#5856d6')}<span class="sw-cl"><span class="sw-lt">계정별 페르소나 연결</span></span><span class="sw-val" data-section-val="personaLinks">${charAccs.length ? `${charAccs.length}명` : '없음'}</span>${ic('chev', 'chev' + (open.personaLinks ? ' open' : ''))}</div>`
                 + `<div class="sw-sec-body" data-section-body="personaLinks">${open.personaLinks ? renderAccountSection('personaLinks', lists) : ''}</div>`,
-                '캐릭터의 {{user}}는 계정 설정 → 실리 연결 → 현재 페르소나 순으로 적용됩니다.')}
+                '직접 고른 페르소나를 먼저 사용합니다. 지정하지 않으면 실리태번 연결, 최근 본편 대화 순으로 상대를 찾습니다.')}
             ${photoSettings(s)}
             ${group('화면',
                 cell('moon', '#1c1c1e', '테마', `<select data-set="theme">${opt('auto', '시스템 설정', s.theme)}${opt('light', '밝게', s.theme)}${opt('dark', '어둡게', s.theme)}</select>`)
@@ -6261,30 +6724,19 @@ function storyTokenAccountOptions(a, s) {
 }
 function personaGroup(k, a) {
     const s = settings();
-    const pu = ctx().powerUserSettings || {};
-    const conn = connectedPersona(k);
-    const ambig = !a.persona && hasAmbiguousPersonas(k);
     const names = getPersonaOptions();
-    const lp = linkedPersonaKey(k);
-    const lpAcc = lp && db.accounts[lp];
-    const foot = lpAcc
-        ? `SNS 계정 @${esc(lpAcc.handle)} (${esc(who(lp).name)})에 연동 중입니다.`
-        : lp
-            ? '이 페르소나를 팔로우하면 SNS에서도 본편 상대로 연동됩니다.'
-            : ambig
-                ? '실리에서 여러 페르소나가 연결되어 있어 직접 선택해야 합니다.'
-                : '연결된 페르소나가 없어 현재 페르소나를 사용합니다.';
+    const fmt = formatPersonaResolution(k, getPersonaResolution(k), { compact: false });
     const storyOn = a.storyRef !== false;
     const { curTok, isCustom, options: tokOpts } = storyTokenAccountOptions(a, s);
-    return group('본편 참고',
-        cell('people', '#ff9500', '연결할 페르소나', personaLinkSelect(k, a, names, { compact: false }))
+    return `<div class="sw-gh">본편 참고</div><div class="sw-card">`
+        + `<div class="sw-cell sw-persona-row" data-persona-row="${esc(k)}">${sq('people', '#ff9500')}<span class="sw-cl"><span class="sw-lt">연결할 페르소나</span></span>${personaLinkSelect(k, a, names, { compact: false })}</div>`
         + cell('book', '#a2845e', '본편 대화 참고', `<input type="checkbox" class="sw-switch" data-acc="${esc(k)}" data-field="storyRef" ${storyOn ? 'checked' : ''}>`)
         + (storyOn
             ? `<div class="sw-cell link subcell" data-roompick="${esc(k)}" data-other="${esc(k)}">${sq('bubbles', '#34c759')}<span class="sw-cl"><span class="sw-lt">참고할 채팅방</span></span><span class="sw-val">${esc(roomLabel(k, a.storyRoomIds))}</span>${ic('chev', 'chev')}</div>`
                 + `<label class="sw-cell subcell">${sq('doc', '#5ac8fa')}<span class="sw-cl"><span class="sw-lt">본편 참고 분량</span></span><select data-storymode="${esc(k)}">${tokOpts}</select></label>`
                 + (isCustom ? `<label class="sw-cell subcell">${sq('doc', '#5ac8fa')}<span class="sw-cl"><span class="sw-lt">직접 입력</span></span><span class="sw-unit"><input type="number" min="0" max="${STORY_TOKENS_MAX}" step="100" data-acc="${esc(k)}" data-field="storyTokens" value="${curTok}">토큰</span></label>` : '')
-            : ''),
-        foot + (storyOn ? ' 최근 대화부터 설정한 토큰 범위 내에서 원문 맥락을 보존해 참고해요.' : ''));
+            : '')
+        + `</div><div class="sw-gf" data-persona-foot="${esc(k)}">${fmt.foot + (storyOn ? ' 최근 대화부터 설정한 토큰 범위 내에서 원문 맥락을 보존해 참고해요.' : '')}</div>`;
 }
 function editSheet(k) {
     if (k === 'me') {
@@ -6535,10 +6987,24 @@ function sheetHtml() {
         const tokenBudgetText = hasTokenInfo
             ? `${Number(info.storyTokens || 0).toLocaleString()} / ${Number(info.storyTokenBudget || 0).toLocaleString()} 토큰${info.storyTokensEstimated ? ' (추정)' : ''}`
             : '';
+        const personaSourceLabel = {
+            manual: '직접 지정',
+            manual_missing: '연결 확인 필요',
+            st_single: '실리태번 연결',
+            st_multi_chat: '실리태번 연결 (현재 채팅방)',
+            st_multi_recent: '실리태번 연결 (최근 대화)',
+            recent: '최근 본편 대화',
+            st_multi: '선택 필요',
+            none: info?.personaStatus === 'story_off' ? '본편 참고 꺼짐' : info?.personaStatus === 'error' ? '확인 실패' : info?.personaStatus === 'needs_selection' ? '선택 필요' : '미연결',
+        };
+        const personaSummary = info?.personaSource
+            ? `${personaSourceLabel[info.personaSource] || info.personaSource}${info.personaName ? ` · ${info.personaName}` : ''}`
+            : '';
         return glassWrap('center wide', enter, `<div class="sw-gtitle"><b>글 생성 정보</b></div>
             ${info
                 ? field('생성 방식', info.trigger === 'manual' ? '수동 게시' : '자동 게시')
                     + field('글감 유형', modeLabel[info.mode] || info.mode || '알 수 없음')
+                    + (personaSummary ? field('연결 페르소나', personaSummary) : '')
                     + field('본편 마지막 진행', formatLastAt(info.lastStoryAt))
                     + field('본편 기반 생성 횟수', `${info.storyCount ?? 0}회`)
                     + field(info.storyPolicy ? '본편 선택 방식' : '본편 선택 확률', probText)
@@ -6738,9 +7204,10 @@ function renderPanel(resetScroll, toY) {
 
 async function onClick(e) {
     lastUserAt = Date.now();
-    const t = e.target.closest('[data-ac-pick],[data-act],[data-go],[data-open],[data-profile],[data-like],[data-likers],[data-pickacc],[data-relopen],[data-relmode],[data-relset],[data-rt],[data-reply],[data-del],[data-follow],[data-now],[data-redo],[data-handles],[data-handle],[data-step],[data-fontstep],[data-roompick],[data-roomtoggle],[data-back],[data-replyto],[data-edit],[data-save],[data-share],[data-zoom],[data-tab]');
+    const t = e.target.closest('[data-ac-pick],[data-act],[data-go],[data-open],[data-profile],[data-like],[data-likers],[data-pickacc],[data-relopen],[data-relmode],[data-relset],[data-rt],[data-reply],[data-del],[data-follow],[data-now],[data-redo],[data-handles],[data-handle],[data-step],[data-fontstep],[data-roompick],[data-roomtoggle],[data-check-persona],[data-back],[data-replyto],[data-edit],[data-save],[data-share],[data-zoom],[data-tab]');
     if (!t || t.disabled) return;
     const d = t.dataset;
+    if (d.checkPersona) { e.preventDefault?.(); e.stopPropagation?.(); return checkPersonaForAccount(d.checkPersona); }
     if (d.acPick !== undefined) { applyMentionPick(Number(d.acPick)); return; }
     if (blockedDuringSave(d)) { e.preventDefault(); return; }
     if (d.fontstep !== undefined) {
@@ -6994,6 +7461,7 @@ async function onClick(e) {
                     a.storyRoomIds = saved;
                 }
                 clearStoryCaches();
+                invalidateCharacterPersona(sh.key, { clearRelations: true });
                 saveDb();
             }
             view.sheet = { t: 'edit', key: sh.key };
@@ -7345,6 +7813,7 @@ function onChange(e) {
             if (!patchPersonaSelect(el.dataset.acc)) render();
             return;
         }
+        const prevPersonaVal = el.dataset.field === 'persona' ? String(a.persona || '') : '';
         const prevBio = el.dataset.field === 'bio' ? (a.bio || '') : null;
         const langChanged = el.dataset.field === 'lang' && v !== (a.lang || '');
         a[el.dataset.field] = v;
@@ -7356,18 +7825,16 @@ function onChange(e) {
         }
         if (el.dataset.field === 'persona') {
             clearStoryCaches();
-            clearRelationCaches();
-            for (const pk of followedPersonaKeys()) {
-                relVer.set(pairKey(el.dataset.acc, pk), (relVer.get(pairKey(el.dataset.acc, pk)) || 0) + 1);
-                purgeFutureReplies(el.dataset.acc, pk);
-                purgeFutureReplies(pk, el.dataset.acc);
-            }
+            invalidateCharacterPersona(el.dataset.acc, { clearRelations: true });
         }
         if (langChanged && a.bio) rewriteBio(el.dataset.acc).then(render).catch((err) => toast(`소개를 못 바꿨어요: ${err.message}`));
         saveDb();
         const f = el.dataset.field;
         if (f === 'auto' || f === 'autoReply' || f === 'persona' || f === 'lang') {
             if (!patchAccountSetting(el.dataset.acc, f)) render();
+            if (f === 'persona' && prevPersonaVal && !v && getPersonaResolution(el.dataset.acc).status === 'unchecked') {
+                void checkPersonaForAccount(el.dataset.acc);
+            }
         } else if (el.type === 'range' || el.tagName === 'SELECT' || ['bio', 'autoBio', 'storyRef'].includes(f)) {
             render();
         }
@@ -8014,9 +8481,10 @@ function unshift() {
     for (const ev of [eventTypes.GENERATION_ENDED, eventTypes.GENERATION_STOPPED]) eventSource.on(ev, () => { setMainBusy(false); });
     eventSource.on(eventTypes.APP_READY, () => { addMenu(); restoreProfile(); });
     // 본편 대화·카드·로어북이 바뀌면 캐시를 비움 (읽기만 함)
-    for (const ev of [eventTypes.CHAT_CHANGED, eventTypes.MESSAGE_RECEIVED, eventTypes.MESSAGE_SENT, eventTypes.MESSAGE_EDITED, eventTypes.MESSAGE_DELETED, eventTypes.MESSAGE_SWIPED, eventTypes.MESSAGE_UPDATED]) if (ev) eventSource.on(ev, clearStoryCaches);
+    if (eventTypes.CHAT_CHANGED) eventSource.on(eventTypes.CHAT_CHANGED, () => onMainChatChanged('chat'));
+    for (const ev of [eventTypes.MESSAGE_RECEIVED, eventTypes.MESSAGE_SENT, eventTypes.MESSAGE_EDITED, eventTypes.MESSAGE_DELETED, eventTypes.MESSAGE_SWIPED, eventTypes.MESSAGE_UPDATED]) if (ev) eventSource.on(ev, () => onMainChatChanged('msg'));
     for (const ev of [eventTypes.WORLDINFO_UPDATED, eventTypes.CHARACTER_EDITED]) if (ev) eventSource.on(ev, () => { bookCache.clear(); clearRelationCaches(); });
-    if (eventTypes.CHARACTER_EDITED) eventSource.on(eventTypes.CHARACTER_EDITED, clearStoryCaches);
+    if (eventTypes.CHARACTER_EDITED) eventSource.on(eventTypes.CHARACTER_EDITED, () => onMainChatChanged('char'));
     const flush = () => { if (saveTimer) writeDb(); };
     window.addEventListener('pagehide', flush);
     document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); else refresh(); });
